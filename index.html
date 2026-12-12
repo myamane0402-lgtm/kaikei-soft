@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#1f6fb2">
+  <title>クラブ会計</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🧾</text></svg>">
+  <link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+  <header class="app-header">
+    <div class="brand">
+      <span class="brand-icon" aria-hidden="true">🧾</span>
+      <div>
+        <div class="brand-title" id="team-name">クラブ会計</div>
+        <div class="brand-sub">レシートを読み取って、収支をかんたん管理</div>
+      </div>
+    </div>
+    <nav class="tabs" role="tablist" aria-label="メニュー">
+      <button class="tab" data-view="home" role="tab"><span aria-hidden="true">🏠</span>ホーム</button>
+      <button class="tab" data-view="scan" role="tab"><span aria-hidden="true">📷</span>レシート読み取り</button>
+      <button class="tab" data-view="ledger" role="tab"><span aria-hidden="true">📒</span>帳簿</button>
+      <button class="tab" data-view="input" role="tab"><span aria-hidden="true">✏️</span>手入力</button>
+      <button class="tab" data-view="receipts" role="tab"><span aria-hidden="true">🗂️</span>レシート保管</button>
+      <button class="tab" data-view="settings" role="tab"><span aria-hidden="true">⚙️</span>設定</button>
+    </nav>
+  </header>
+
+  <main id="main">
+    <!-- ホーム -->
+    <section class="view" id="view-home" hidden></section>
+
+    <!-- レシート読み取り -->
+    <section class="view" id="view-scan" hidden>
+      <h2>レシート読み取り</h2>
+      <p class="lead">レシートの写真を選ぶと、日付・お店・金額・品目を読み取ってジャンルを自動で選びます。内容を確認して「保存」を押してください。</p>
+      <label class="dropzone" id="dropzone" tabindex="0">
+        <input type="file" id="file-input" accept="image/*" multiple hidden>
+        <span class="dz-icon" aria-hidden="true">📷</span>
+        <span class="dz-main">ここをタップして写真を選ぶ</span>
+        <span class="dz-sub">パソコンなら画像をここにドラッグしてもOK・何枚でもまとめて選べます</span>
+      </label>
+      <div class="scan-actions" id="scan-actions" hidden>
+        <button class="btn primary" id="save-all">すべて保存</button>
+        <span class="muted" id="scan-count"></span>
+      </div>
+      <div id="scan-list" class="scan-list"></div>
+      <details class="tips">
+        <summary>きれいに読み取るコツ</summary>
+        <ul>
+          <li>レシートを平らにして、明るい場所で真上から撮ってください。</li>
+          <li>レシート全体が写るように、背景は暗めの無地がおすすめです。</li>
+          <li>読み取りがずれたら、写真の下の「↻ 回転」や「もう一度読み取る」を試してください。</li>
+          <li>読み取った内容は自由に直せます。直したお店のジャンルは次から自動で選ばれます。</li>
+        </ul>
+      </details>
+    </section>
+
+    <!-- 帳簿 -->
+    <section class="view" id="view-ledger" hidden></section>
+
+    <!-- 手入力 -->
+    <section class="view" id="view-input" hidden></section>
+
+    <!-- レシート保管 -->
+    <section class="view" id="view-receipts" hidden></section>
+
+    <!-- 設定 -->
+    <section class="view" id="view-settings" hidden></section>
+  </main>
+
+  <!-- 編集・画像表示用の画面 -->
+  <dialog id="modal" class="modal">
+    <div class="modal-inner" id="modal-body"></div>
+  </dialog>
+
+  <!-- 印刷用の収支報告書 -->
+  <div id="print-area" class="print-area"></div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <script src="js/db.js"></script>
+  <script src="js/categories.js"></script>
+  <script src="js/parser.js"></script>
+  <script src="js/ocr.js"></script>
+  <script src="js/app.js"></script>
+</body>
+</html>

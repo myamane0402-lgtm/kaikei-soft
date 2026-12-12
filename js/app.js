@@ -1,0 +1,1394 @@
+/*
+ * クラブ会計アプリ本体（画面の表示と操作）。
+ */
+(function () {
+  'use strict';
+
+  const DB = window.KaikeiDB;
+  const Cat = window.KaikeiCategories;
+  const Parser = window.KaikeiParser;
+  const OCR = window.KaikeiOCR;
+
+  // ---------- 小さな道具 ----------
+  const $ = (sel, el) => (el || document).querySelector(sel);
+  const $$ = (sel, el) => Array.from((el || document).querySelectorAll(sel));
+  const esc = (s) =>
+    String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const yen = (n) => '¥' + Math.round(Number(n) || 0).toLocaleString('ja-JP');
+  const pad = (n) => String(n).padStart(2, '0');
+  const WEEK = ['日', '月', '火', '水', '木', '金', '土'];
+  function todayStr() {
+    const d = new Date();
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  }
+  function fmtDate(s, withWeek) {
+    if (!s) return '';
+    const [y, m, d] = s.split('-').map(Number);
+    const w = withWeek ? `（${WEEK[new Date(y, m - 1, d).getDay()]}）` : '';
+    return `${y}/${pad(m)}/${pad(d)}${w}`;
+  }
+  function toInt(v) {
+    const n = parseInt(String(v == null ? '' : v).normalize('NFKC').replace(/[^\d-]/g, ''), 10);
+    return isFinite(n) ? n : 0;
+  }
+  function toast(msg) {
+    const t = $('#toast');
+    t.textContent = msg;
+    t.classList.add('show');
+    clearTimeout(toast.timer);
+    toast.timer = setTimeout(() => t.classList.remove('show'), 2600);
+  }
+  function download(filename, blob) {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 2000);
+  }
+  function blobToDataUrl(blob) {
+    return new Promise((resolve, reject) => {
+      const r = new FileReader();
+      r.onload = () => resolve(r.result);
+      r.onerror = () => reject(r.error);
+      r.readAsDataURL(blob);
+    });
+  }
+  async function dataUrlToBlob(url) {
+    const m = /^data:(image\/[a-z+.-]+);base64,([A-Za-z0-9+/=]+)$/.exec(String(url || ''));
+    if (!m) return null;
+    const bin = atob(m[2]);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new Blob([bytes], { type: m[1] });
+  }
+
+  // ---------- 状態 ----------
+  const DEFAULT_SETTINGS = {
+    teamName: '',
+    fyStart: 4,
+    openingBalance: 0,
+    categories: JSON.parse(JSON.stringify(Cat.DEFAULT_CATEGORIES)),
+    storeRules: {},
+    storeNames: {},
+    lastBackup: null,
+  };
+  const state = {
+    entries: [],
+    settings: JSON.parse(JSON.stringify(DEFAULT_SETTINGS)),
+    view: 'home',
+    period: null,
+    ledger: { type: 'all', category: '', q: '', group: false, order: 'asc' },
+    input: { type: 'expense' },
+    scan: [],
+    scanBusy: false,
+  };
+  const imageUrls = new Map();
+
+  async function loadAll() {
+    state.entries = (await DB.getAll('entries')) || [];
+    const saved = await DB.getSetting('settings', null);
+    if (saved && typeof saved === 'object') {
+      state.settings = Object.assign(JSON.parse(JSON.stringify(DEFAULT_SETTINGS)), saved);
+      const c = state.settings.categories || {};
+      state.settings.categories = {
+        expense: Array.isArray(c.expense) && c.expense.length ? c.expense : DEFAULT_SETTINGS.categories.expense.slice(),
+        income: Array.isArray(c.income) && c.income.length ? c.income : DEFAULT_SETTINGS.categories.income.slice(),
+      };
+    }
+    if (!state.period) state.period = 'fy:' + fyOf(todayStr());
+  }
+  function saveSettings() {
+    return DB.setSetting('settings', state.settings);
+  }
+  async function saveEntry(entry) {
+    entry.updatedAt = Date.now();
+    if (!entry.createdAt) entry.createdAt = entry.updatedAt;
+    await DB.put('entries', entry);
+    const i = state.entries.findIndex((e) => e.id === entry.id);
+    if (i >= 0) state.entries[i] = entry;
+    else state.entries.push(entry);
+    if (navigator.storage && navigator.storage.persist && !saveEntry.asked) {
+      saveEntry.asked = true;
+      navigator.storage.persist().catch(() => {});
+    }
+  }
+  async function deleteEntry(id) {
+    const e = state.entries.find((x) => x.id === id);
+    if (e && e.receiptId) await DB.remove('receipts', e.receiptId);
+    await DB.remove('entries', id);
+    state.entries = state.entries.filter((x) => x.id !== id);
+  }
+  async function saveImage(blob) {
+    const id = DB.newId();
+    await DB.put('receipts', { id, blob, createdAt: Date.now() });
+    return id;
+  }
+  async function imageUrl(id) {
+    if (!id) return null;
+    if (imageUrls.has(id)) return imageUrls.get(id);
+    const row = await DB.get('receipts', id);
+    if (!row || !row.blob) return null;
+    const url = URL.createObjectURL(row.blob);
+    imageUrls.set(id, url);
+    return url;
+  }
+  function learnStore(store, category) {
+    const key = Cat.storeKey(store);
+    if (!key || key.length < 2) return;
+    state.settings.storeRules[key] = category;
+    state.settings.storeNames[key] = String(store).trim().slice(0, 60);
+  }
+
+  // ---------- 期間（年度・月） ----------
+  function fyOf(dateStr) {
+    const [y, m] = dateStr.split('-').map(Number);
+    return m >= state.settings.fyStart ? y : y - 1;
+  }
+  function fyLabel(fy) {
+    return state.settings.fyStart === 1 ? `${fy}年` : `${fy}年度`;
+  }
+  function fyRange(fy) {
+    const s = state.settings.fyStart;
+    const start = `${fy}-${pad(s)}-01`;
+    const endD = new Date(fy + 1, s - 1, 0);
+    const end = `${endD.getFullYear()}-${pad(endD.getMonth() + 1)}-${pad(endD.getDate())}`;
+    return { start, end };
+  }
+  function periodRange(p) {
+    const v = p || state.period;
+    if (v === 'all') return null;
+    if (v.startsWith('fy:')) return fyRange(parseInt(v.slice(3), 10));
+    if (v.startsWith('m:')) {
+      const [y, m] = v.slice(2).split('-').map(Number);
+      const endD = new Date(y, m, 0);
+      return { start: `${y}-${pad(m)}-01`, end: `${y}-${pad(m)}-${pad(endD.getDate())}` };
+    }
+    return null;
+  }
+  function periodLabel(p) {
+    const v = p || state.period;
+    if (v === 'all') return '全期間';
+    if (v.startsWith('fy:')) return fyLabel(parseInt(v.slice(3), 10));
+    const [y, m] = v.slice(2).split('-').map(Number);
+    return `${y}年${m}月`;
+  }
+  function inPeriod(e, p) {
+    const r = periodRange(p);
+    return !r || (e.date >= r.start && e.date <= r.end);
+  }
+  function periodSelectHtml(id) {
+    const fys = new Set([fyOf(todayStr())]);
+    state.entries.forEach((e) => fys.add(fyOf(e.date)));
+    const curFy = state.period.startsWith('fy:') ? parseInt(state.period.slice(3), 10) : state.period.startsWith('m:') ? fyOf(state.period.slice(2) + '-01') : fyOf(todayStr());
+    fys.add(curFy);
+    let html = `<select id="${id}" class="period-select" aria-label="期間">`;
+    Array.from(fys)
+      .sort((a, b) => b - a)
+      .forEach((fy) => {
+        const r = fyRange(fy);
+        html += `<option value="fy:${fy}">${fyLabel(fy)}（${r.start.slice(0, 7).replace('-', '/')}〜${r.end.slice(0, 7).replace('-', '/')}）</option>`;
+        if (fy === curFy) {
+          const s = state.settings.fyStart;
+          for (let i = 0; i < 12; i++) {
+            const d = new Date(fy, s - 1 + i, 1);
+            const v = `${d.getFullYear()}-${pad(d.getMonth() + 1)}`;
+            html += `<option value="m:${v}">　${d.getFullYear()}年${d.getMonth() + 1}月</option>`;
+          }
+        }
+      });
+    html += `<option value="all">全期間</option></select>`;
+    return html;
+  }
+  function bindPeriodSelect(id) {
+    const sel = $('#' + id);
+    if (!sel) return;
+    sel.value = state.period;
+    sel.addEventListener('change', () => {
+      state.period = sel.value;
+      render();
+    });
+  }
+
+  // ---------- 集計 ----------
+  const signed = (e) => (e.type === 'income' ? 1 : -1) * (Number(e.amount) || 0);
+  function sorted(entries, order) {
+    const list = entries.slice().sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : (a.createdAt || 0) - (b.createdAt || 0)));
+    return order === 'desc' ? list.reverse() : list;
+  }
+  function carryOver(p) {
+    const r = periodRange(p);
+    let bal = Number(state.settings.openingBalance) || 0;
+    if (r) state.entries.forEach((e) => e.date < r.start && (bal += signed(e)));
+    return bal;
+  }
+  function summarize(p) {
+    const list = state.entries.filter((e) => inPeriod(e, p));
+    const sum = { income: 0, expense: 0, byCat: { income: {}, expense: {} }, count: { income: {}, expense: {} }, list };
+    list.forEach((e) => {
+      const t = e.type === 'income' ? 'income' : 'expense';
+      const a = Number(e.amount) || 0;
+      sum[t] += a;
+      sum.byCat[t][e.category] = (sum.byCat[t][e.category] || 0) + a;
+      sum.count[t][e.category] = (sum.count[t][e.category] || 0) + 1;
+    });
+    sum.carry = carryOver(p);
+    sum.balance = sum.carry + sum.income - sum.expense;
+    return sum;
+  }
+  function runningBalances() {
+    const map = new Map();
+    let bal = Number(state.settings.openingBalance) || 0;
+    sorted(state.entries, 'asc').forEach((e) => {
+      bal += signed(e);
+      map.set(e.id, bal);
+    });
+    return map;
+  }
+  function catColor(name, type) {
+    return Cat.colorOf(name, state.settings.categories[type] || []);
+  }
+  function chip(name, type) {
+    return `<span class="chip" style="--c:${catColor(name, type)}">${esc(name)}</span>`;
+  }
+
+  // ---------- 画面切り替え ----------
+  const VIEWS = ['home', 'scan', 'ledger', 'input', 'receipts', 'settings'];
+  function go(view) {
+    if (!VIEWS.includes(view)) view = 'home';
+    if (location.hash !== '#' + view) history.pushState(null, '', '#' + view);
+    state.view = view;
+    render();
+    window.scrollTo(0, 0);
+  }
+  function render() {
+    $('#team-name').textContent = state.settings.teamName || 'クラブ会計';
+    document.title = (state.settings.teamName ? state.settings.teamName + ' ' : '') + 'クラブ会計';
+    $$('.tab').forEach((t) => {
+      const on = t.dataset.view === state.view;
+      t.classList.toggle('active', on);
+      t.setAttribute('aria-selected', on ? 'true' : 'false');
+    });
+    VIEWS.forEach((v) => ($('#view-' + v).hidden = v !== state.view));
+    if (state.view === 'home') renderHome();
+    if (state.view === 'scan') renderScanHeader();
+    if (state.view === 'ledger') renderLedger();
+    if (state.view === 'input') renderInput();
+    if (state.view === 'receipts') renderReceipts();
+    if (state.view === 'settings') renderSettings();
+  }
+
+  // ---------- ホーム ----------
+  function bars(byCat, type, total) {
+    const cats = Object.keys(byCat).sort((a, b) => byCat[b] - byCat[a]);
+    if (!cats.length) return `<p class="muted">まだ記録がありません</p>`;
+    return `<ul class="bars">${cats
+      .map((c) => {
+        const pct = total ? Math.round((byCat[c] / total) * 1000) / 10 : 0;
+        return `<li><div class="bar-label">${chip(c, type)}<span class="bar-amount">${yen(byCat[c])}<small>${pct}%</small></span></div>
+        <div class="bar-track"><div class="bar-fill" style="width:${Math.max(pct, 1)}%;background:${catColor(c, type)}"></div></div></li>`;
+      })
+      .join('')}</ul>`;
+  }
+  function monthChart() {
+    let months = [];
+    let fy;
+    if (state.period.startsWith('fy:')) fy = parseInt(state.period.slice(3), 10);
+    else if (state.period.startsWith('m:')) fy = fyOf(state.period.slice(2) + '-01');
+    if (fy != null) {
+      for (let i = 0; i < 12; i++) {
+        const d = new Date(fy, state.settings.fyStart - 1 + i, 1);
+        months.push(`${d.getFullYear()}-${pad(d.getMonth() + 1)}`);
+      }
+    } else {
+      const now = new Date();
+      for (let i = 11; i >= 0; i--) {
+        const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
+        months.push(`${d.getFullYear()}-${pad(d.getMonth() + 1)}`);
+      }
+    }
+    const data = months.map((m) => {
+      let inc = 0;
+      let exp = 0;
+      state.entries.forEach((e) => {
+        if (e.date.slice(0, 7) !== m) return;
+        if (e.type === 'income') inc += Number(e.amount) || 0;
+        else exp += Number(e.amount) || 0;
+      });
+      return { m, inc, exp };
+    });
+    const max = Math.max(1, ...data.map((d) => Math.max(d.inc, d.exp)));
+    return `<div class="month-chart" role="img" aria-label="月ごとの収入と支出">${data
+      .map(
+        (d) => `<button class="mc-col" data-month="${d.m}" title="${d.m.replace('-', '年')}月 収入 ${yen(d.inc)} / 支出 ${yen(d.exp)}">
+        <div class="mc-bars"><div class="mc-bar inc" style="height:${(d.inc / max) * 100}%"></div><div class="mc-bar exp" style="height:${(d.exp / max) * 100}%"></div></div>
+        <div class="mc-label">${parseInt(d.m.slice(5), 10)}月</div></button>`
+      )
+      .join('')}</div>
+      <div class="legend"><span><i class="dot inc"></i>収入</span><span><i class="dot exp"></i>支出</span><span class="muted">月を押すとその月の帳簿を表示</span></div>`;
+  }
+  function entryRows(list, opts) {
+    const o = opts || {};
+    const bal = o.balance ? runningBalances() : null;
+    return list
+      .map((e) => {
+        const isInc = e.type === 'income';
+        return `<tr class="entry-row" data-id="${esc(e.id)}" tabindex="0">
+          <td class="nowrap c-date">${fmtDate(e.date)}</td>
+          <td class="c-cat">${chip(e.category, isInc ? 'income' : 'expense')}</td>
+          <td class="desc"><div>${esc(e.payee || '')}</div>${e.memo ? `<div class="muted small">${esc(e.memo)}</div>` : ''}</td>
+          <td class="num inc">${isInc ? yen(e.amount) : ''}</td>
+          <td class="num exp">${isInc ? '' : yen(e.amount)}</td>
+          ${bal ? `<td class="num c-bal">${yen(bal.get(e.id))}</td>` : ''}
+          <td class="center c-rc">${e.receiptId ? '<span title="レシートあり" aria-label="レシートあり">📎</span>' : ''}</td>
+        </tr>`;
+      })
+      .join('');
+  }
+  function bindEntryRows(root) {
+    $$('.entry-row', root).forEach((row) => {
+      const open = () => openEditor(row.dataset.id);
+      row.addEventListener('click', open);
+      row.addEventListener('keydown', (ev) => (ev.key === 'Enter' ? open() : null));
+    });
+  }
+  function renderHome() {
+    const el = $('#view-home');
+    if (!state.entries.length) {
+      el.innerHTML = `
+        <div class="welcome card">
+          <h2>ようこそ！ クラブの会計をはじめましょう</h2>
+          <ol class="steps">
+            <li><b>設定</b>でチーム名と、今の残高（前年度からの繰越金）を入れます。</li>
+            <li><b>レシート読み取り</b>で、レシートの写真を選びます。日付・お店・金額を読み取り、ジャンルを自動で仕分けます。</li>
+            <li>会費などの<b>収入</b>は「手入力」から記録します。</li>
+          </ol>
+          <div class="btn-row">
+            <button class="btn primary big" data-go="scan">📷 レシートを読み取る</button>
+            <button class="btn big" data-go="input">✏️ 収入を記録する</button>
+            <button class="btn big" data-go="settings">⚙️ 設定をする</button>
+          </div>
+          <p class="muted small">データはこのブラウザの中だけに保存され、外部には送られません。</p>
+        </div>`;
+      $$('[data-go]', el).forEach((b) => b.addEventListener('click', () => go(b.dataset.go)));
+      return;
+    }
+    const s = summarize();
+    const recent = sorted(state.entries, 'desc').slice(0, 5);
+    const needBackup = !state.settings.lastBackup || Date.now() - state.settings.lastBackup > 30 * 864e5;
+    el.innerHTML = `
+      <div class="toolbar">
+        <label>期間 ${periodSelectHtml('home-period')}</label>
+        <span class="spacer"></span>
+        <button class="btn" id="print-report">🖨️ 収支報告書を印刷</button>
+      </div>
+      ${needBackup ? `<div class="notice">💾 しばらくバックアップを保存していません。<a href="#settings" data-go="settings">設定</a>から保存しておくと安心です。</div>` : ''}
+      <div class="cards">
+        <div class="stat"><div class="stat-label">前期からの繰越</div><div class="stat-value">${yen(s.carry)}</div></div>
+        <div class="stat inc"><div class="stat-label">収入</div><div class="stat-value">${yen(s.income)}</div></div>
+        <div class="stat exp"><div class="stat-label">支出</div><div class="stat-value">${yen(s.expense)}</div></div>
+        <div class="stat bal"><div class="stat-label">残高</div><div class="stat-value">${yen(s.balance)}</div></div>
+      </div>
+      <div class="grid2">
+        <div class="card"><h3>支出のジャンル別（${esc(periodLabel())}）</h3>${bars(s.byCat.expense, 'expense', s.expense)}</div>
+        <div class="card"><h3>収入の内訳（${esc(periodLabel())}）</h3>${bars(s.byCat.income, 'income', s.income)}</div>
+      </div>
+      <div class="card"><h3>月ごとの収支</h3>${monthChart()}</div>
+      <div class="card">
+        <div class="card-head"><h3>最近の記録</h3><button class="btn small" data-go="ledger">帳簿をすべて見る</button></div>
+        <div class="table-wrap"><table class="ledger"><thead><tr><th>日付</th><th>ジャンル</th><th>内容</th><th class="num">収入</th><th class="num">支出</th><th></th></tr></thead>
+        <tbody>${entryRows(recent)}</tbody></table></div>
+      </div>`;
+    bindPeriodSelect('home-period');
+    $$('[data-go]', el).forEach((b) =>
+      b.addEventListener('click', (ev) => {
+        ev.preventDefault();
+        go(b.dataset.go);
+      })
+    );
+    $('#print-report').addEventListener('click', printReportDialog);
+    $$('.mc-col', el).forEach((c) =>
+      c.addEventListener('click', () => {
+        state.period = 'm:' + c.dataset.month;
+        go('ledger');
+      })
+    );
+    bindEntryRows(el);
+  }
+
+  // ---------- 帳簿 ----------
+  function ledgerList() {
+    const f = state.ledger;
+    const q = f.q.trim().normalize('NFKC').toLowerCase();
+    return state.entries.filter((e) => {
+      if (!inPeriod(e)) return false;
+      if (f.type !== 'all' && e.type !== f.type) return false;
+      if (f.category && e.category !== f.category) return false;
+      if (q) {
+        const hay = [e.payee, e.memo, e.category, (e.items || []).map((i) => i.name).join(' '), String(e.amount)]
+          .join(' ')
+          .normalize('NFKC')
+          .toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }
+  function renderLedger() {
+    const el = $('#view-ledger');
+    const f = state.ledger;
+    const cats = Array.from(new Set([...state.settings.categories.expense, ...state.settings.categories.income]));
+    const list = ledgerList();
+    const inc = list.filter((e) => e.type === 'income').reduce((a, e) => a + (Number(e.amount) || 0), 0);
+    const exp = list.filter((e) => e.type !== 'income').reduce((a, e) => a + (Number(e.amount) || 0), 0);
+    let body = '';
+    if (!list.length) {
+      body = `<div class="empty">この条件の記録はありません。</div>`;
+    } else if (!f.group) {
+      body = `<div class="table-wrap"><table class="ledger"><thead><tr><th>日付</th><th>ジャンル</th><th>内容</th><th class="num">収入</th><th class="num">支出</th><th class="num">残高</th><th></th></tr></thead>
+        <tbody>${entryRows(sorted(list, f.order), { balance: true })}</tbody>
+        <tfoot><tr><td colspan="3">合計（${list.length}件）</td><td class="num inc">${yen(inc)}</td><td class="num exp">${yen(exp)}</td><td colspan="2"></td></tr></tfoot></table></div>`;
+    } else {
+      ['income', 'expense'].forEach((type) => {
+        const ofType = list.filter((e) => (type === 'income' ? e.type === 'income' : e.type !== 'income'));
+        if (!ofType.length) return;
+        const order = state.settings.categories[type];
+        const groups = {};
+        ofType.forEach((e) => (groups[e.category] = groups[e.category] || []).push(e));
+        const names = Object.keys(groups).sort((a, b) => {
+          const ia = order.indexOf(a);
+          const ib = order.indexOf(b);
+          return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib);
+        });
+        const total = ofType.reduce((a, e) => a + (Number(e.amount) || 0), 0);
+        body += `<h3 class="group-title ${type}">${type === 'income' ? '収入' : '支出'}　${yen(total)}</h3>`;
+        names.forEach((name) => {
+          const g = sorted(groups[name], f.order);
+          const sum = g.reduce((a, e) => a + (Number(e.amount) || 0), 0);
+          body += `<details class="group" open><summary>${chip(name, type)}<span class="muted">${g.length}件</span><span class="group-sum">${yen(sum)}</span></summary>
+            <div class="table-wrap"><table class="ledger compact"><tbody>${g
+              .map(
+                (e) => `<tr class="entry-row" data-id="${esc(e.id)}" tabindex="0"><td class="nowrap c-date">${fmtDate(e.date)}</td>
+                <td class="desc"><div>${esc(e.payee || '')}</div>${e.memo ? `<div class="muted small">${esc(e.memo)}</div>` : ''}</td>
+                <td class="num c-amt">${yen(e.amount)}</td><td class="center c-rc">${e.receiptId ? '📎' : ''}</td></tr>`
+              )
+              .join('')}</tbody></table></div></details>`;
+        });
+      });
+    }
+    el.innerHTML = `
+      <h2>帳簿</h2>
+      <div class="toolbar wrap">
+        <label>期間 ${periodSelectHtml('ledger-period')}</label>
+        <label>種類 <select id="lg-type"><option value="all">すべて</option><option value="income">収入</option><option value="expense">支出</option></select></label>
+        <label>ジャンル <select id="lg-cat"><option value="">すべて</option>${cats.map((c) => `<option>${esc(c)}</option>`).join('')}</select></label>
+        <label class="grow">検索 <input type="search" id="lg-q" placeholder="お店・メモ・品目・金額" value="${esc(f.q)}"></label>
+      </div>
+      <div class="toolbar">
+        <div class="seg" role="group" aria-label="表示方法">
+          <button class="${f.group ? '' : 'on'}" data-group="0">日付順</button>
+          <button class="${f.group ? 'on' : ''}" data-group="1">ジャンル別に仕分け</button>
+        </div>
+        <select id="lg-order" aria-label="並び順"><option value="asc">古い順</option><option value="desc">新しい順</option></select>
+        <span class="spacer"></span>
+        <button class="btn" id="lg-csv">📄 CSV（Excel）で書き出す</button>
+      </div>
+      <div class="summary-line">${list.length}件　収入 <b class="inc">${yen(inc)}</b>　支出 <b class="exp">${yen(exp)}</b>　差引 <b>${yen(inc - exp)}</b></div>
+      ${body}`;
+    bindPeriodSelect('ledger-period');
+    $('#lg-type').value = f.type;
+    $('#lg-cat').value = f.category;
+    $('#lg-order').value = f.order;
+    $('#lg-type').addEventListener('change', (ev) => ((f.type = ev.target.value), renderLedger()));
+    $('#lg-cat').addEventListener('change', (ev) => ((f.category = ev.target.value), renderLedger()));
+    $('#lg-order').addEventListener('change', (ev) => ((f.order = ev.target.value), renderLedger()));
+    const q = $('#lg-q');
+    q.addEventListener('input', () => {
+      f.q = q.value;
+      clearTimeout(renderLedger.t);
+      renderLedger.t = setTimeout(() => {
+        renderLedger();
+        const nq = $('#lg-q');
+        nq.focus();
+        nq.setSelectionRange(nq.value.length, nq.value.length);
+      }, 250);
+    });
+    $$('[data-group]', el).forEach((b) => b.addEventListener('click', () => ((f.group = b.dataset.group === '1'), renderLedger())));
+    $('#lg-csv').addEventListener('click', () => exportCsv(sorted(list, 'asc')));
+    bindEntryRows(el);
+  }
+
+  // ---------- 品目の編集（読み取り画面と編集画面で共通） ----------
+  function itemsEditorHtml(items) {
+    return `<div class="items">
+      <div class="items-head"><span>品目（任意）</span><button type="button" class="btn small" data-act="add-item">＋ 品目を追加</button></div>
+      <div class="items-rows">${(items || []).map(itemRowHtml).join('')}</div>
+      <div class="items-foot muted small"></div>
+    </div>`;
+  }
+  function itemRowHtml(it) {
+    return `<div class="item-row"><input type="text" class="it-name" placeholder="品名" value="${esc(it ? it.name : '')}" aria-label="品名">
+      <input type="text" inputmode="numeric" class="it-price" placeholder="金額" value="${it && it.price ? esc(it.price) : ''}" aria-label="品目の金額">
+      <button type="button" class="icon-btn" data-act="del-item" aria-label="この品目を消す">✕</button></div>`;
+  }
+  function readItems(root) {
+    return $$('.item-row', root)
+      .map((r) => ({ name: $('.it-name', r).value.trim(), price: toInt($('.it-price', r).value) }))
+      .filter((i) => i.name || i.price);
+  }
+  function bindItemsEditor(root, getAmountInput) {
+    const update = () => {
+      const items = readItems(root);
+      const foot = $('.items-foot', root);
+      if (!items.length) {
+        foot.innerHTML = '';
+        return;
+      }
+      const sum = items.reduce((a, i) => a + i.price, 0);
+      const amt = toInt(getAmountInput().value);
+      if (amt && sum !== amt) {
+        foot.innerHTML = `品目の合計 ${yen(sum)}（金額 ${yen(amt)} と違います。割引・税・読み取りの違いかもしれません）
+          <button type="button" class="link-btn" data-act="use-sum">品目の合計を金額にする</button>`;
+      } else foot.textContent = `品目の合計 ${yen(sum)}`;
+    };
+    root.addEventListener('click', (ev) => {
+      const act = ev.target.dataset && ev.target.dataset.act;
+      if (act === 'add-item') {
+        $('.items-rows', root).insertAdjacentHTML('beforeend', itemRowHtml(null));
+        const rows = $$('.item-row', root);
+        $('.it-name', rows[rows.length - 1]).focus();
+        update();
+      } else if (act === 'del-item') {
+        ev.target.closest('.item-row').remove();
+        update();
+      } else if (act === 'use-sum') {
+        getAmountInput().value = readItems(root).reduce((a, i) => a + i.price, 0);
+        getAmountInput().dispatchEvent(new Event('input', { bubbles: true }));
+        update();
+      }
+    });
+    root.addEventListener('input', update);
+    getAmountInput().addEventListener('input', update);
+    update();
+    return update;
+  }
+  function categoryOptions(type, selected) {
+    const list = state.settings.categories[type].slice();
+    if (selected && !list.includes(selected)) list.push(selected);
+    return list.map((c) => `<option ${c === selected ? 'selected' : ''}>${esc(c)}</option>`).join('');
+  }
+  function findDuplicate(date, amount, exceptId) {
+    return state.entries.find((e) => e.id !== exceptId && e.type !== 'income' && e.date === date && Number(e.amount) === Number(amount));
+  }
+
+  // ---------- レシート読み取り ----------
+  function renderScanHeader() {
+    const pending = state.scan.filter((s) => s.status !== 'saved');
+    $('#scan-actions').hidden = pending.filter((s) => s.status === 'done').length < 2;
+    $('#scan-count').textContent = pending.length ? `確認待ち ${pending.length}枚` : '';
+  }
+  async function addFiles(files) {
+    const imgs = Array.from(files).filter((f) => /^image\//.test(f.type) || /\.(jpe?g|png|webp|gif|bmp|heic|heif)$/i.test(f.name));
+    if (!imgs.length) {
+      toast('画像ファイルを選んでください');
+      return;
+    }
+    for (const file of imgs) {
+      const item = { id: DB.newId(), file, rotation: 0, status: 'queued', progress: 0, progressText: '順番待ち', data: null };
+      state.scan.unshift(item);
+      $('#scan-list').insertAdjacentHTML('afterbegin', `<div class="scan-card card" id="scan-${item.id}"></div>`);
+      renderScanCard(item);
+    }
+    renderScanHeader();
+    processQueue();
+  }
+  async function processQueue() {
+    if (state.scanBusy) return;
+    state.scanBusy = true;
+    try {
+      let item;
+      while ((item = state.scan.slice().reverse().find((s) => s.status === 'queued'))) {
+        await readReceipt(item);
+      }
+    } finally {
+      state.scanBusy = false;
+    }
+  }
+  async function readReceipt(item) {
+    item.status = 'reading';
+    item.progress = 0;
+    item.progressText = '準備しています';
+    item.error = null;
+    renderScanCard(item);
+    try {
+      item.blob = await OCR.compress(item.file, item.rotation);
+      if (item.url) URL.revokeObjectURL(item.url);
+      item.url = URL.createObjectURL(item.blob);
+      renderScanCard(item);
+      const res = await OCR.recognize(item.blob, {
+        onProgress: (text, p, status) => {
+          item.progressText = text;
+          item.progress = status === 'recognizing text' ? 0.3 + p * 0.7 : Math.min(0.3, p * 0.3);
+          const card = $('#scan-' + item.id);
+          if (card) {
+            const bar = $('.progress-fill', card);
+            const label = $('.progress-text', card);
+            if (bar) bar.style.width = Math.round(item.progress * 100) + '%';
+            if (label) label.textContent = text;
+          }
+        },
+      });
+      const parsed = Parser.parseReceipt(res.text);
+      const guess = Cat.guessCategory(parsed, state.settings.categories.expense, state.settings.storeRules);
+      item.data = {
+        date: parsed.date || todayStr(),
+        store: parsed.store,
+        amount: parsed.total || '',
+        category: guess.category,
+        memo: '',
+        items: parsed.items,
+        text: res.text,
+      };
+      item.hints = {
+        noDate: !parsed.date,
+        noTotal: !parsed.total,
+        learned: guess.learned,
+        lowConf: res.confidence < 50,
+      };
+      item.status = 'done';
+    } catch (e) {
+      console.error(e);
+      item.status = 'error';
+      item.error = e && e.message ? e.message : '読み取りに失敗しました';
+      if (!item.data) item.data = { date: todayStr(), store: '', amount: '', category: 'その他', memo: '', items: [], text: '' };
+    }
+    renderScanCard(item);
+    renderScanHeader();
+  }
+  function renderScanCard(item) {
+    const card = $('#scan-' + item.id);
+    if (!card) return;
+    if (item.status === 'saved') {
+      card.classList.add('saved');
+      card.innerHTML = `<div class="saved-line">✅ 保存しました：${fmtDate(item.saved.date)} ${esc(item.saved.payee)} ${yen(item.saved.amount)}（${esc(item.saved.category)}）
+        <button class="link-btn" data-act="open">開く</button><button class="link-btn" data-act="hide">閉じる</button></div>`;
+      $('[data-act=open]', card).addEventListener('click', () => openEditor(item.saved.id));
+      $('[data-act=hide]', card).addEventListener('click', () => {
+        card.remove();
+        state.scan = state.scan.filter((s) => s !== item);
+        renderScanHeader();
+      });
+      return;
+    }
+    const img = item.url ? `<img src="${item.url}" alt="レシートの画像" data-act="zoom">` : `<div class="img-placeholder">画像を準備中…</div>`;
+    const reading = item.status === 'reading' || item.status === 'queued';
+    let form = '';
+    if (reading) {
+      form = `<div class="reading"><div class="progress-text">${esc(item.progressText)}</div>
+        <div class="progress"><div class="progress-fill" style="width:${Math.round(item.progress * 100)}%"></div></div>
+        <p class="muted small">初めての読み取りは、準備に少し時間がかかります。</p></div>`;
+    } else {
+      const d = item.data;
+      const h = item.hints || {};
+      const dup = d.amount ? findDuplicate(d.date, d.amount) : null;
+      form = `
+        ${item.error ? `<div class="notice error">⚠️ ${esc(item.error)} 内容を手で入力して保存することもできます。</div>` : ''}
+        ${h.lowConf ? `<div class="notice">文字がはっきり読み取れなかったかもしれません。内容をよく確認してください。</div>` : ''}
+        <div class="form-grid">
+          <label>日付${h.noDate ? '<span class="hint">読み取れなかったので今日の日付です</span>' : ''}<input type="date" class="f-date" value="${esc(d.date)}" required></label>
+          <label>金額（円）${h.noTotal ? '<span class="hint">読み取れませんでした</span>' : ''}<input type="text" inputmode="numeric" class="f-amount big-input" value="${esc(d.amount)}" placeholder="例: 1200" required></label>
+          <label class="full">お店・支払先<input type="text" class="f-store" value="${esc(d.store)}" placeholder="例: スポーツショップ○○"></label>
+          <label>ジャンル<span class="hint ok">${h.learned ? '以前の選択から自動で選びました' : '自動で選びました'}</span>
+            <select class="f-cat">${categoryOptions('expense', d.category)}</select></label>
+          <label>メモ<input type="text" class="f-memo" value="${esc(d.memo)}" placeholder="例: 練習用ボール"></label>
+        </div>
+        ${itemsEditorHtml(d.items)}
+        <div class="dup-warn">${dup ? `<div class="notice">⚠️ 同じ日付・同じ金額の支出がすでにあります（${esc(dup.payee || dup.category)}）。二重登録に気をつけてください。</div>` : ''}</div>
+        <details class="raw"><summary>読み取った文字を見る</summary><pre>${esc(d.text || '（なし）')}</pre></details>
+        <div class="btn-row">
+          <button class="btn primary" data-act="save">💾 保存する</button>
+          <button class="btn" data-act="discard">取り消す</button>
+        </div>`;
+    }
+    card.innerHTML = `
+      <div class="scan-img">${img}
+        <div class="img-actions">
+          <button class="btn small" data-act="rotate" ${reading ? 'disabled' : ''}>↻ 回転して読み直す</button>
+          <button class="btn small" data-act="reread" ${reading ? 'disabled' : ''}>もう一度読み取る</button>
+        </div>
+      </div>
+      <div class="scan-form">${form}</div>`;
+    const zoom = $('[data-act=zoom]', card);
+    if (zoom) zoom.addEventListener('click', () => showImage(item.url));
+    $('[data-act=rotate]', card).addEventListener('click', () => {
+      item.rotation = (item.rotation + 90) % 360;
+      item.status = 'queued';
+      renderScanCard(item);
+      processQueue();
+    });
+    $('[data-act=reread]', card).addEventListener('click', () => {
+      item.status = 'queued';
+      renderScanCard(item);
+      processQueue();
+    });
+    if (reading) return;
+    const sync = () => {
+      const d = item.data;
+      d.date = $('.f-date', card).value;
+      d.amount = $('.f-amount', card).value;
+      d.store = $('.f-store', card).value;
+      d.category = $('.f-cat', card).value;
+      d.memo = $('.f-memo', card).value;
+      d.items = readItems(card);
+      const dup = toInt(d.amount) ? findDuplicate(d.date, toInt(d.amount)) : null;
+      $('.dup-warn', card).innerHTML = dup
+        ? `<div class="notice">⚠️ 同じ日付・同じ金額の支出がすでにあります（${esc(dup.payee || dup.category)}）。二重登録に気をつけてください。</div>`
+        : '';
+    };
+    card.addEventListener('input', sync);
+    card.addEventListener('change', sync);
+    bindItemsEditor($('.items', card), () => $('.f-amount', card));
+    $('[data-act=save]', card).addEventListener('click', () => saveScan(item));
+    $('[data-act=discard]', card).addEventListener('click', () => {
+      if (!confirm('この読み取り結果を取り消しますか？（保存されません）')) return;
+      card.remove();
+      state.scan = state.scan.filter((s) => s !== item);
+      renderScanHeader();
+    });
+  }
+  async function saveScan(item, quiet) {
+    const d = item.data;
+    const amount = toInt(d.amount);
+    if (!d.date || amount <= 0) {
+      if (!quiet) toast('日付と金額を入れてください');
+      const card = $('#scan-' + item.id);
+      if (card) $(amount <= 0 ? '.f-amount' : '.f-date', card).focus();
+      return false;
+    }
+    const receiptId = item.blob ? await saveImage(item.blob) : null;
+    const entry = {
+      id: DB.newId(),
+      type: 'expense',
+      date: d.date,
+      category: d.category,
+      payee: d.store.trim(),
+      amount,
+      memo: d.memo.trim(),
+      items: d.items.filter((i) => i.name || i.price),
+      receiptId,
+      ocrText: d.text || '',
+    };
+    await saveEntry(entry);
+    if (entry.payee) {
+      learnStore(entry.payee, entry.category);
+      await saveSettings();
+    }
+    item.status = 'saved';
+    item.saved = entry;
+    renderScanCard(item);
+    renderScanHeader();
+    if (!quiet) toast('保存しました');
+    return true;
+  }
+
+  // ---------- 手入力 ----------
+  function renderInput() {
+    const el = $('#view-input');
+    const type = state.input.type;
+    const isInc = type === 'income';
+    const recent = sorted(state.entries.filter((e) => !e.ocrText), 'desc').slice(0, 5);
+    el.innerHTML = `
+      <h2>手入力</h2>
+      <p class="lead">会費などの収入や、レシートのない支出を記録します。</p>
+      <div class="seg big" role="group" aria-label="収入か支出か">
+        <button class="${isInc ? 'on inc' : ''}" data-type="income">＋ 収入</button>
+        <button class="${isInc ? '' : 'on exp'}" data-type="expense">− 支出</button>
+      </div>
+      <form class="card" id="input-form" autocomplete="off">
+        <div class="form-grid">
+          <label>日付<input type="date" name="date" value="${todayStr()}" required></label>
+          <label>ジャンル<select name="category">${categoryOptions(type, isInc ? '会費' : 'その他')}</select></label>
+          <label class="full">${isInc ? '誰から・何のお金か' : 'お店・支払先'}<input type="text" name="payee" placeholder="${isInc ? '例: 4月分会費' : '例: ○○体育館'}"></label>
+          ${
+            isInc
+              ? `<div class="full calc"><span class="muted small">人数×金額で計算（任意）</span>
+                 <div class="calc-row"><input type="text" inputmode="numeric" name="unit" placeholder="1人あたり" aria-label="1人あたりの金額"> 円 ×
+                 <input type="text" inputmode="numeric" name="count" placeholder="人数" aria-label="人数"> 人</div></div>`
+              : ''
+          }
+          <label>金額（円）<input type="text" inputmode="numeric" name="amount" class="big-input" placeholder="例: 3000" required></label>
+          <label>メモ<input type="text" name="memo" placeholder="${isInc ? '例: 15名分' : '例: 練習試合の会場代'}"></label>
+          <label class="full">レシート・領収書の画像（任意）<input type="file" name="image" accept="image/*"></label>
+        </div>
+        <div class="btn-row"><button class="btn primary big" type="submit">記録する</button></div>
+      </form>
+      ${
+        recent.length
+          ? `<div class="card"><h3>最近の手入力</h3><div class="table-wrap"><table class="ledger"><thead><tr><th>日付</th><th>ジャンル</th><th>内容</th><th class="num">収入</th><th class="num">支出</th><th></th></tr></thead><tbody>${entryRows(
+              recent
+            )}</tbody></table></div></div>`
+          : ''
+      }`;
+    $$('[data-type]', el).forEach((b) => b.addEventListener('click', () => ((state.input.type = b.dataset.type), renderInput())));
+    const form = $('#input-form');
+    if (isInc) {
+      const calc = () => {
+        const u = toInt(form.unit.value);
+        const c = toInt(form.count.value);
+        if (u && c) {
+          form.amount.value = u * c;
+          if (!form.memo.value || /^\d+名分$/.test(form.memo.value)) form.memo.value = `${c}名分`;
+        }
+      };
+      form.unit.addEventListener('input', calc);
+      form.count.addEventListener('input', calc);
+    }
+    form.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const amount = toInt(form.amount.value);
+      if (!form.date.value || amount <= 0) {
+        toast('日付と金額を入れてください');
+        return;
+      }
+      let receiptId = null;
+      const file = form.image.files[0];
+      if (file) {
+        try {
+          receiptId = await saveImage(await OCR.compress(file));
+        } catch (e) {
+          toast('画像を保存できませんでした');
+        }
+      }
+      const entry = {
+        id: DB.newId(),
+        type,
+        date: form.date.value,
+        category: form.category.value,
+        payee: form.payee.value.trim(),
+        amount,
+        memo: form.memo.value.trim(),
+        items: [],
+        receiptId,
+      };
+      await saveEntry(entry);
+      if (type === 'expense' && entry.payee) {
+        learnStore(entry.payee, entry.category);
+        await saveSettings();
+      }
+      toast(`${isInc ? '収入' : '支出'} ${yen(amount)} を記録しました`);
+      renderInput();
+    });
+  }
+
+  // ---------- レシート保管 ----------
+  async function renderReceipts() {
+    const el = $('#view-receipts');
+    const withImg = sorted(state.entries.filter((e) => e.receiptId && inPeriod(e)), 'desc');
+    const without = state.entries.filter((e) => !e.receiptId && e.type !== 'income' && inPeriod(e));
+    el.innerHTML = `
+      <h2>レシート保管</h2>
+      <div class="toolbar"><label>期間 ${periodSelectHtml('rc-period')}</label><span class="spacer"></span>
+        <span class="muted">${withImg.length}枚${without.length ? `／レシートのない支出 ${without.length}件` : ''}</span></div>
+      ${withImg.length ? '' : '<div class="empty">この期間のレシート画像はありません。</div>'}
+      <div class="gallery">${withImg
+        .map(
+          (e) => `<button class="rc-card" data-id="${esc(e.id)}"><div class="rc-thumb" data-rid="${esc(e.receiptId)}"></div>
+          <div class="rc-info"><div class="rc-top"><span>${fmtDate(e.date)}</span><b>${yen(e.amount)}</b></div>
+          <div class="rc-payee">${esc(e.payee || '（お店名なし）')}</div>${chip(e.category, e.type === 'income' ? 'income' : 'expense')}</div></button>`
+        )
+        .join('')}</div>`;
+    bindPeriodSelect('rc-period');
+    $$('.rc-card', el).forEach((c) => c.addEventListener('click', () => openEditor(c.dataset.id)));
+    for (const t of $$('.rc-thumb', el)) {
+      const url = await imageUrl(t.dataset.rid);
+      if (url) t.style.backgroundImage = `url("${url}")`;
+    }
+  }
+
+  // ---------- 編集画面 ----------
+  const modal = () => $('#modal');
+  function closeModal() {
+    if (modal().open) modal().close();
+  }
+  function showImage(url) {
+    if (!url) return;
+    $('#modal-body').innerHTML = `<div class="img-view"><img src="${url}" alt="レシートの画像"></div>
+      <div class="btn-row"><button class="btn" data-act="close">閉じる</button></div>`;
+    $('[data-act=close]', modal()).addEventListener('click', closeModal);
+    if (!modal().open) modal().showModal();
+  }
+  async function openEditor(id) {
+    const e = state.entries.find((x) => x.id === id);
+    if (!e) return;
+    let type = e.type === 'income' ? 'income' : 'expense';
+    let newImage = null;
+    let removeImage = false;
+    const url = await imageUrl(e.receiptId);
+    const body = $('#modal-body');
+    body.innerHTML = `
+      <div class="modal-head"><h2>記録の編集</h2><button class="icon-btn" data-act="close" aria-label="閉じる">✕</button></div>
+      <div class="editor">
+        <div class="ed-img">${url ? `<img src="${url}" alt="レシートの画像" data-act="zoom">` : '<div class="img-placeholder">画像なし</div>'}
+          <label class="btn small file-btn">${url ? '画像を差し替える' : '画像を付ける'}<input type="file" accept="image/*" data-act="img" hidden></label>
+          ${url ? '<button class="btn small" data-act="rmimg">画像を外す</button>' : ''}
+        </div>
+        <div class="ed-form">
+          <div class="seg" role="group" aria-label="収入か支出か"><button data-type="income">＋ 収入</button><button data-type="expense">− 支出</button></div>
+          <div class="form-grid">
+            <label>日付<input type="date" class="f-date" value="${esc(e.date)}"></label>
+            <label>金額（円）<input type="text" inputmode="numeric" class="f-amount big-input" value="${esc(e.amount)}"></label>
+            <label class="full">お店・支払先・相手<input type="text" class="f-store" value="${esc(e.payee || '')}"></label>
+            <label>ジャンル<select class="f-cat"></select></label>
+            <label>メモ<input type="text" class="f-memo" value="${esc(e.memo || '')}"></label>
+          </div>
+          ${itemsEditorHtml(e.items)}
+          ${e.ocrText ? `<details class="raw"><summary>読み取った文字を見る</summary><pre>${esc(e.ocrText)}</pre></details>` : ''}
+          <div class="btn-row">
+            <button class="btn primary" data-act="save">💾 保存する</button>
+            <button class="btn" data-act="close">閉じる</button>
+            <span class="spacer"></span>
+            <button class="btn danger" data-act="delete">🗑 削除</button>
+          </div>
+        </div>
+      </div>`;
+    const catSel = $('.f-cat', body);
+    const setType = (t) => {
+      const keep = catSel.value || e.category;
+      type = t;
+      $$('[data-type]', body).forEach((b) => b.classList.toggle('on', b.dataset.type === t));
+      catSel.innerHTML = categoryOptions(t, state.settings.categories[t].includes(keep) || t === (e.type === 'income' ? 'income' : 'expense') ? keep : 'その他');
+    };
+    setType(type);
+    $$('[data-type]', body).forEach((b) => b.addEventListener('click', () => setType(b.dataset.type)));
+    bindItemsEditor($('.items', body), () => $('.f-amount', body));
+    $$('[data-act=close]', body).forEach((b) => b.addEventListener('click', closeModal));
+    const zoom = $('[data-act=zoom]', body);
+    if (zoom) zoom.addEventListener('click', () => window.open(url, '_blank'));
+    $('[data-act=img]', body).addEventListener('change', async (ev) => {
+      const f = ev.target.files[0];
+      if (!f) return;
+      newImage = await OCR.compress(f);
+      removeImage = false;
+      $('.ed-img', body).insertAdjacentHTML('afterbegin', '<p class="hint ok">新しい画像を選びました（保存で反映）</p>');
+    });
+    const rm = $('[data-act=rmimg]', body);
+    if (rm)
+      rm.addEventListener('click', () => {
+        removeImage = true;
+        newImage = null;
+        $('.ed-img img', body).style.opacity = 0.3;
+        toast('保存すると画像が外れます');
+      });
+    $('[data-act=save]', body).addEventListener('click', async () => {
+      const amount = toInt($('.f-amount', body).value);
+      const date = $('.f-date', body).value;
+      if (!date || amount <= 0) {
+        toast('日付と金額を入れてください');
+        return;
+      }
+      const updated = Object.assign({}, e, {
+        type,
+        date,
+        amount,
+        payee: $('.f-store', body).value.trim(),
+        category: catSel.value,
+        memo: $('.f-memo', body).value.trim(),
+        items: readItems(body),
+      });
+      if ((removeImage || newImage) && e.receiptId) {
+        await DB.remove('receipts', e.receiptId);
+        imageUrls.delete(e.receiptId);
+        updated.receiptId = null;
+      }
+      if (newImage) updated.receiptId = await saveImage(newImage);
+      await saveEntry(updated);
+      if (type === 'expense' && updated.payee) {
+        learnStore(updated.payee, updated.category);
+        await saveSettings();
+      }
+      closeModal();
+      toast('保存しました');
+      render();
+    });
+    $('[data-act=delete]', body).addEventListener('click', async () => {
+      if (!confirm(`${fmtDate(e.date)} ${e.payee || e.category} ${yen(e.amount)} を削除しますか？\n（レシート画像も一緒に消えます）`)) return;
+      await deleteEntry(e.id);
+      closeModal();
+      toast('削除しました');
+      render();
+    });
+    if (!modal().open) modal().showModal();
+  }
+
+  // ---------- 設定 ----------
+  function renderSettings() {
+    const el = $('#view-settings');
+    const st = state.settings;
+    const months = Array.from({ length: 12 }, (_, i) => `<option value="${i + 1}" ${st.fyStart === i + 1 ? 'selected' : ''}>${i + 1}月</option>`).join('');
+    const catList = (type) =>
+      `<ul class="cat-list">${st.categories[type]
+        .map(
+          (c) => `<li>${chip(c, type)}<span class="spacer"></span>
+          ${c === 'その他' ? '' : `<button class="link-btn" data-rename="${type}" data-name="${esc(c)}">名前を変える</button><button class="link-btn danger" data-del="${type}" data-name="${esc(c)}">削除</button>`}</li>`
+        )
+        .join('')}</ul>
+      <form class="add-cat" data-type="${type}"><input type="text" placeholder="新しいジャンル名" maxlength="20" aria-label="新しいジャンル名"><button class="btn small" type="submit">追加</button></form>`;
+    const rules = Object.entries(st.storeRules || {});
+    el.innerHTML = `
+      <h2>設定</h2>
+      <form class="card" id="basic-form">
+        <h3>基本設定</h3>
+        <div class="form-grid">
+          <label class="full">チーム名<input type="text" name="teamName" value="${esc(st.teamName)}" placeholder="例: ○○FC" maxlength="40"></label>
+          <label>年度の始まり<select name="fyStart">${months}</select></label>
+          <label>使い始める前の残高（前年度からの繰越金）<input type="text" inputmode="numeric" name="openingBalance" value="${esc(st.openingBalance)}"></label>
+        </div>
+        <div class="btn-row"><button class="btn primary" type="submit">保存する</button></div>
+      </form>
+      <div class="card">
+        <h3>ジャンル</h3>
+        <p class="muted small">レシートはこのジャンルに自動で仕分けられます。名前を変えると、これまでの記録も変わります。</p>
+        <div class="grid2"><div><h4>支出</h4>${catList('expense')}</div><div><h4>収入</h4>${catList('income')}</div></div>
+      </div>
+      <div class="card">
+        <h3>覚えたお店</h3>
+        <p class="muted small">保存したお店とジャンルの組み合わせを覚えて、次から自動で選びます。</p>
+        ${
+          rules.length
+            ? `<ul class="rule-list">${rules
+                .map(
+                  ([k, c]) => `<li><span>${esc((st.storeNames || {})[k] || k)}</span><span class="spacer"></span>
+                  <select data-rule="${esc(k)}" aria-label="ジャンル">${categoryOptions('expense', c)}</select>
+                  <button class="icon-btn" data-delrule="${esc(k)}" aria-label="忘れる">✕</button></li>`
+                )
+                .join('')}</ul>`
+            : '<p class="muted">まだありません。</p>'
+        }
+      </div>
+      <div class="card">
+        <h3>データの保存と引き継ぎ</h3>
+        <p>データは<b>このブラウザの中だけ</b>に保存されています。別のパソコンやスマホでは見られません。役員の引き継ぎや端末の買い替えのときは、「バックアップを保存」したファイルを新しい端末で「バックアップから戻す」で読み込んでください。</p>
+        <p class="muted small">最後にバックアップを保存した日: ${st.lastBackup ? fmtDate(new Date(st.lastBackup).toISOString().slice(0, 10)) : 'まだありません'}</p>
+        <div class="btn-row wrap">
+          <button class="btn primary" id="backup">💾 バックアップを保存</button>
+          <label class="btn file-btn">📂 バックアップから戻す<input type="file" id="restore" accept="application/json,.json" hidden></label>
+          <button class="btn" id="csv-all">📄 全データをCSVで書き出す</button>
+          <span class="spacer"></span>
+          <button class="btn danger" id="wipe">すべてのデータを消す</button>
+        </div>
+      </div>
+      <div class="card muted small">
+        <h3>レシートの読み取りについて</h3>
+        <p>読み取りは、無料のオープンソースソフト「Tesseract.js」を使って、このブラウザの中で行います。画像や内容が外部のサーバーに送られることはなく、APIキーや登録も必要ありません。最初の1回だけ、読み取り用のプログラムと日本語データ（約5MB）をダウンロードします。</p>
+      </div>`;
+    $('#basic-form').addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const f = ev.target;
+      st.teamName = f.teamName.value.trim();
+      st.fyStart = Math.min(12, Math.max(1, parseInt(f.fyStart.value, 10) || 4));
+      st.openingBalance = toInt(f.openingBalance.value);
+      await saveSettings();
+      state.period = 'fy:' + fyOf(todayStr());
+      toast('設定を保存しました');
+      render();
+    });
+    $$('.add-cat', el).forEach((form) =>
+      form.addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        const type = form.dataset.type;
+        const name = $('input', form).value.trim();
+        if (!name) return;
+        if (st.categories[type].includes(name)) return toast('同じ名前のジャンルがあります');
+        const list = st.categories[type];
+        const other = list.indexOf('その他');
+        if (other >= 0) list.splice(other, 0, name);
+        else list.push(name);
+        await saveSettings();
+        renderSettings();
+      })
+    );
+    $$('[data-rename]', el).forEach((b) =>
+      b.addEventListener('click', async () => {
+        const type = b.dataset.rename;
+        const old = b.dataset.name;
+        const name = (prompt(`「${old}」の新しい名前`, old) || '').trim();
+        if (!name || name === old) return;
+        if (st.categories[type].includes(name)) return toast('同じ名前のジャンルがあります');
+        st.categories[type] = st.categories[type].map((c) => (c === old ? name : c));
+        for (const e of state.entries) {
+          if ((e.type === 'income' ? 'income' : 'expense') === type && e.category === old) {
+            e.category = name;
+            await saveEntry(e);
+          }
+        }
+        if (type === 'expense') Object.keys(st.storeRules).forEach((k) => st.storeRules[k] === old && (st.storeRules[k] = name));
+        await saveSettings();
+        toast('名前を変えました');
+        renderSettings();
+      })
+    );
+    $$('[data-del]', el).forEach((b) =>
+      b.addEventListener('click', async () => {
+        const type = b.dataset.del;
+        const name = b.dataset.name;
+        const used = state.entries.filter((e) => (e.type === 'income' ? 'income' : 'expense') === type && e.category === name);
+        if (!confirm(used.length ? `「${name}」には${used.length}件の記録があります。削除すると「その他」に移ります。よろしいですか？` : `「${name}」を削除しますか？`)) return;
+        st.categories[type] = st.categories[type].filter((c) => c !== name);
+        if (!st.categories[type].includes('その他')) st.categories[type].push('その他');
+        for (const e of used) {
+          e.category = 'その他';
+          await saveEntry(e);
+        }
+        if (type === 'expense') Object.keys(st.storeRules).forEach((k) => st.storeRules[k] === name && delete st.storeRules[k]);
+        await saveSettings();
+        renderSettings();
+      })
+    );
+    $$('[data-rule]', el).forEach((s) =>
+      s.addEventListener('change', async () => {
+        st.storeRules[s.dataset.rule] = s.value;
+        await saveSettings();
+        toast('変更しました');
+      })
+    );
+    $$('[data-delrule]', el).forEach((b) =>
+      b.addEventListener('click', async () => {
+        delete st.storeRules[b.dataset.delrule];
+        delete st.storeNames[b.dataset.delrule];
+        await saveSettings();
+        renderSettings();
+      })
+    );
+    $('#backup').addEventListener('click', backup);
+    $('#restore').addEventListener('change', (ev) => ev.target.files[0] && restore(ev.target.files[0]));
+    $('#csv-all').addEventListener('click', () => exportCsv(sorted(state.entries, 'asc')));
+    $('#wipe').addEventListener('click', async () => {
+      const ans = prompt('すべての記録・レシート画像・設定を消します。元に戻せません。\n消す場合は「けす」と入力してください。');
+      if (ans !== 'けす') return;
+      await DB.clear('entries');
+      await DB.clear('receipts');
+      await DB.clear('settings');
+      imageUrls.clear();
+      state.entries = [];
+      state.settings = JSON.parse(JSON.stringify(DEFAULT_SETTINGS));
+      state.period = 'fy:' + fyOf(todayStr());
+      toast('すべてのデータを消しました');
+      go('home');
+    });
+  }
+
+  // ---------- 書き出し・バックアップ ----------
+  function csvCell(v) {
+    const s = String(v == null ? '' : v);
+    const safe = /^[=+\-@\t\r]/.test(s) && !/^-?\d+$/.test(s) ? "'" + s : s;
+    return /[",\n\r]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
+  }
+  function exportCsv(list) {
+    const head = ['日付', '種類', 'ジャンル', 'お店・相手', 'メモ', '収入', '支出', '品目', 'レシート画像'];
+    const rows = list.map((e) => [
+      e.date,
+      e.type === 'income' ? '収入' : '支出',
+      e.category,
+      e.payee || '',
+      e.memo || '',
+      e.type === 'income' ? e.amount : '',
+      e.type === 'income' ? '' : e.amount,
+      (e.items || []).map((i) => `${i.name} ${i.price}`).join(' / '),
+      e.receiptId ? 'あり' : '',
+    ]);
+    const csv = '﻿' + [head, ...rows].map((r) => r.map(csvCell).join(',')).join('\r\n');
+    download(`会計_${(state.settings.teamName || 'クラブ').replace(/[\\/:*?"<>|]/g, '')}_${todayStr()}.csv`, new Blob([csv], { type: 'text/csv' }));
+    toast(`${list.length}件を書き出しました`);
+  }
+  async function backup() {
+    toast('バックアップを作っています…');
+    const receipts = (await DB.getAll('receipts')) || [];
+    const imgs = [];
+    for (const r of receipts) {
+      if (r.blob) imgs.push({ id: r.id, data: await blobToDataUrl(r.blob) });
+    }
+    const st = Object.assign({}, state.settings, { lastBackup: Date.now() });
+    const data = { app: 'kaikei-soft', version: 1, exportedAt: new Date().toISOString(), settings: st, entries: state.entries, receipts: imgs };
+    download(`会計バックアップ_${todayStr()}.json`, new Blob([JSON.stringify(data)], { type: 'application/json' }));
+    state.settings.lastBackup = st.lastBackup;
+    await saveSettings();
+    toast('バックアップを保存しました');
+    if (state.view === 'settings') renderSettings();
+  }
+  function cleanEntry(e) {
+    if (!e || typeof e !== 'object') return null;
+    const date = String(e.date || '');
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return null;
+    return {
+      id: String(e.id || DB.newId()).slice(0, 80),
+      type: e.type === 'income' ? 'income' : 'expense',
+      date,
+      category: String(e.category || 'その他').slice(0, 40),
+      payee: String(e.payee || '').slice(0, 200),
+      amount: Math.max(0, toInt(e.amount)),
+      memo: String(e.memo || '').slice(0, 500),
+      items: Array.isArray(e.items) ? e.items.slice(0, 200).map((i) => ({ name: String((i && i.name) || '').slice(0, 100), price: toInt(i && i.price) })) : [],
+      receiptId: e.receiptId ? String(e.receiptId).slice(0, 80) : null,
+      ocrText: e.ocrText ? String(e.ocrText).slice(0, 20000) : '',
+      createdAt: Number(e.createdAt) || Date.now(),
+      updatedAt: Number(e.updatedAt) || Date.now(),
+    };
+  }
+  async function restore(file) {
+    let data;
+    try {
+      data = JSON.parse(await file.text());
+    } catch (e) {
+      return toast('バックアップファイルを読み込めませんでした');
+    }
+    if (!data || data.app !== 'kaikei-soft' || !Array.isArray(data.entries)) return toast('このアプリのバックアップファイルではないようです');
+    const entries = data.entries.map(cleanEntry).filter(Boolean);
+    if (!confirm(`${entries.length}件の記録を読み込みます。今このブラウザにあるデータは置き換えられます。よろしいですか？`)) return;
+    await DB.clear('entries');
+    await DB.clear('receipts');
+    imageUrls.clear();
+    for (const r of Array.isArray(data.receipts) ? data.receipts : []) {
+      const blob = await dataUrlToBlob(r && r.data);
+      if (blob && r.id) await DB.put('receipts', { id: String(r.id).slice(0, 80), blob, createdAt: Date.now() });
+    }
+    for (const e of entries) await DB.put('entries', e);
+    const s = data.settings && typeof data.settings === 'object' ? data.settings : {};
+    const strList = (a) => (Array.isArray(a) ? a.map((x) => String(x).slice(0, 40)).filter(Boolean) : null);
+    const rules = {};
+    const names = {};
+    Object.entries(s.storeRules || {}).forEach(([k, v]) => (rules[String(k).slice(0, 80)] = String(v).slice(0, 40)));
+    Object.entries(s.storeNames || {}).forEach(([k, v]) => (names[String(k).slice(0, 80)] = String(v).slice(0, 60)));
+    state.settings = Object.assign(JSON.parse(JSON.stringify(DEFAULT_SETTINGS)), {
+      teamName: String(s.teamName || '').slice(0, 40),
+      fyStart: Math.min(12, Math.max(1, parseInt(s.fyStart, 10) || 4)),
+      openingBalance: toInt(s.openingBalance),
+      categories: {
+        expense: strList(s.categories && s.categories.expense) || DEFAULT_SETTINGS.categories.expense.slice(),
+        income: strList(s.categories && s.categories.income) || DEFAULT_SETTINGS.categories.income.slice(),
+      },
+      storeRules: rules,
+      storeNames: names,
+      lastBackup: Number(s.lastBackup) || null,
+    });
+    await saveSettings();
+    state.entries = entries;
+    state.period = 'fy:' + fyOf(todayStr());
+    toast(`${entries.length}件を読み込みました`);
+    go('home');
+  }
+
+  // ---------- 収支報告書（印刷） ----------
+  function printReportDialog() {
+    $('#modal-body').innerHTML = `
+      <div class="modal-head"><h2>収支報告書を印刷</h2><button class="icon-btn" data-act="close" aria-label="閉じる">✕</button></div>
+      <p>総会などで配れる収支報告書を作ります。印刷画面で「PDFに保存」を選ぶとPDFにもできます。</p>
+      <div class="form-grid">
+        <label class="full">期間 ${periodSelectHtml('pr-period')}</label>
+        <label class="full check"><input type="checkbox" id="pr-detail" checked> 明細（すべての記録の一覧）も付ける</label>
+      </div>
+      <div class="btn-row"><button class="btn primary" data-act="print">🖨️ 印刷する</button><button class="btn" data-act="close">閉じる</button></div>`;
+    const sel = $('#pr-period');
+    sel.value = state.period.startsWith('m:') ? 'fy:' + fyOf(state.period.slice(2) + '-01') : state.period;
+    $$('[data-act=close]', modal()).forEach((b) => b.addEventListener('click', closeModal));
+    $('[data-act=print]', modal()).addEventListener('click', () => {
+      buildReport(sel.value, $('#pr-detail').checked);
+      closeModal();
+      setTimeout(() => window.print(), 50);
+    });
+    if (!modal().open) modal().showModal();
+  }
+  function buildReport(p, detail) {
+    const s = summarize(p);
+    const r = periodRange(p);
+    const st = state.settings;
+    const rows = (type) => {
+      const names = st.categories[type].filter((c) => s.byCat[type][c]).concat(Object.keys(s.byCat[type]).filter((c) => !st.categories[type].includes(c)));
+      return names.map((c) => `<tr><td>${esc(c)}</td><td class="num">${yen(s.byCat[type][c])}</td><td class="muted">${s.count[type][c]}件</td></tr>`).join('');
+    };
+    const list = sorted(s.list, 'asc');
+    $('#print-area').innerHTML = `
+      <h1>${esc(st.teamName || 'クラブ')}　${esc(periodLabel(p))} 会計報告</h1>
+      <p class="pr-period">${r ? `期間：${fmtDate(r.start)} 〜 ${fmtDate(r.end)}` : '期間：全期間'}</p>
+      <h2>収入の部</h2>
+      <table class="pr-table"><thead><tr><th style="width:50%">科目</th><th class="num" style="width:25%">金額</th><th>備考</th></tr></thead><tbody>
+        <tr><td>前期繰越金</td><td class="num">${yen(s.carry)}</td><td></td></tr>${rows('income')}</tbody>
+        <tfoot><tr><td>収入合計</td><td class="num">${yen(s.carry + s.income)}</td><td></td></tr></tfoot></table>
+      <h2>支出の部</h2>
+      <table class="pr-table"><thead><tr><th style="width:50%">科目</th><th class="num" style="width:25%">金額</th><th>備考</th></tr></thead><tbody>${rows('expense') || '<tr><td colspan="3">なし</td></tr>'}</tbody>
+        <tfoot><tr><td>支出合計</td><td class="num">${yen(s.expense)}</td><td></td></tr></tfoot></table>
+      <table class="pr-table pr-total"><tr><td style="width:75%">次期繰越金（収入合計 − 支出合計）</td><td class="num">${yen(s.balance)}</td></tr></table>
+      <div class="pr-sign">
+        <p>上記のとおり報告いたします。</p>
+        <p>　　　　年　　月　　日　　会計　＿＿＿＿＿＿＿＿＿＿＿＿</p>
+        <p>帳簿・領収書等を監査した結果、適正であることを認めます。</p>
+        <p>　　　　年　　月　　日　　監査　＿＿＿＿＿＿＿＿＿＿＿＿</p>
+      </div>
+      ${
+        detail
+          ? `<h2 class="pr-break">明細</h2><table class="pr-table small"><thead><tr><th style="width:15%">日付</th><th style="width:17%">科目</th><th>内容</th><th class="num" style="width:14%">収入</th><th class="num" style="width:14%">支出</th></tr></thead><tbody>${list
+              .map(
+                (e) => `<tr><td>${fmtDate(e.date)}</td><td>${esc(e.category)}</td><td>${esc([e.payee, e.memo].filter(Boolean).join('／'))}</td>
+                <td class="num">${e.type === 'income' ? yen(e.amount) : ''}</td><td class="num">${e.type === 'income' ? '' : yen(e.amount)}</td></tr>`
+              )
+              .join('')}</tbody></table>`
+          : ''
+      }`;
+  }
+
+  // ---------- はじめの準備 ----------
+  async function init() {
+    try {
+      await loadAll();
+    } catch (e) {
+      console.error(e);
+      document.getElementById('main').innerHTML =
+        '<div class="notice error">データを保存する場所（IndexedDB）を使えませんでした。プライベートブラウズを終了するか、別のブラウザで開いてください。</div>';
+      return;
+    }
+    $$('.tab').forEach((t) => t.addEventListener('click', () => go(t.dataset.view)));
+    window.addEventListener('popstate', () => {
+      state.view = (location.hash || '#home').slice(1);
+      render();
+    });
+    const input = $('#file-input');
+    input.addEventListener('change', () => {
+      addFiles(input.files);
+      input.value = '';
+    });
+    const dz = $('#dropzone');
+    dz.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter' || ev.key === ' ') {
+        ev.preventDefault();
+        input.click();
+      }
+    });
+    ['dragenter', 'dragover'].forEach((t) =>
+      dz.addEventListener(t, (ev) => {
+        ev.preventDefault();
+        dz.classList.add('over');
+      })
+    );
+    ['dragleave', 'drop'].forEach((t) => dz.addEventListener(t, () => dz.classList.remove('over')));
+    dz.addEventListener('drop', (ev) => {
+      ev.preventDefault();
+      if (ev.dataTransfer && ev.dataTransfer.files) addFiles(ev.dataTransfer.files);
+    });
+    $('#save-all').addEventListener('click', async () => {
+      let n = 0;
+      for (const item of state.scan.filter((s) => s.status === 'done')) if (await saveScan(item, true)) n++;
+      toast(`${n}件を保存しました`);
+    });
+    modal().addEventListener('click', (ev) => {
+      if (ev.target === modal()) closeModal();
+    });
+    window.addEventListener('afterprint', () => ($('#print-area').innerHTML = ''));
+    state.view = VIEWS.includes((location.hash || '').slice(1)) ? location.hash.slice(1) : 'home';
+    render();
+  }
+
+  // テスト・確認用
+  window.KaikeiApp = { state, render, go };
+  init();
+})();
