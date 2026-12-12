@@ -71,15 +71,157 @@
       return `<div class="card muted small"><h3>レシートの読み取りについて</h3>${local.replace('AIを使わないときは、', '')}</div>`;
     }
     const info = DB.serverInfo || {};
-    if (!info.ai) {
-      return `<div class="card small"><h3>レシートの読み取りについて</h3>
-        <p>いまは、この端末の中で読み取っています。OpenAI（GPT）のAPIキーをサーバーに設定すると、AIで読み取れるようになり、手書きの領収書や崩れた写真にも強くなります。設定のしかたは README の「AIで読み取る」を見てください（キーはサーバーの中だけに置き、ここには入力しません）。</p>
-        <div class="muted">${local}</div></div>`;
-    }
-    return `<div class="card small"><h3>レシートの読み取りについて</h3>
-      <label class="check"><input type="checkbox" id="use-ai" ${state.settings.useAI !== false ? 'checked' : ''}> AI（OpenAI ${esc(info.aiModel || 'GPT')}）で読み取る</label>
-      <p>オンにすると、レシートの写真をサーバー経由で OpenAI に送り、日付・お店・金額・品目・ジャンルを読み取ってもらいます。利用量に応じて OpenAI の料金がかかります。APIキーはサーバーの中だけにあり、この画面やスマホには送られません。AIで読めなかったときは、自動でこの端末での読み取りに切り替わります。</p>
+    const secure = location.protocol === 'https:' || /^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname);
+    return `<div class="card small" id="ai-card"><h3>レシートの読み取り（AI）</h3>
+      ${
+        info.ai
+          ? `<label class="check"><input type="checkbox" id="use-ai" ${state.settings.useAI !== false ? 'checked' : ''}> AI（OpenAI ${esc(info.aiModel || 'GPT')}）で読み取る</label>
+             <p>オンにすると、レシートの写真をサーバー経由で OpenAI に送り、日付・お店・金額・品目・ジャンルを読み取ってもらいます。利用量に応じて OpenAI の料金がかかります。AIで読めなかったときは、自動でこの端末での読み取りに切り替わります。</p>`
+          : `<p>いまは、この端末の中で読み取っています。OpenAI（GPT）のAPIキーを設定すると、AIで読み取れるようになり、手書きの領収書や崩れた写真にも強くなります。</p>`
+      }
+      <div class="ai-status" id="ai-status">OpenAI の設定を確かめています…</div>
+      <div class="btn-row wrap"><button class="btn" id="ai-test" type="button">🔌 接続を確認</button></div>
+      <div class="notice" id="ai-result" hidden></div>
+      <details class="ai-admin" id="ai-admin">
+        <summary>APIキー・モデルを変える（管理パスワードが必要です）</summary>
+        <form id="ai-form" class="form-grid" autocomplete="off">
+          <label class="full">管理パスワード<input type="password" name="password" autocomplete="current-password" required placeholder="Pi の data/admin-password.txt にあります"></label>
+          <label class="full">新しいAPIキー（変えないときは空のまま）<input type="password" name="key" autocomplete="new-password" spellcheck="false" placeholder="sk-..."></label>
+          <label class="full"><span>モデル（変えないときは空のまま。ふつうは <span id="ai-default-model">gpt-5-mini</span>）</span><input type="text" name="model" spellcheck="false" placeholder="gpt-5-mini"></label>
+          <div class="btn-row wrap full">
+            <button class="btn primary" type="submit">確認して保存</button>
+            <button class="btn" type="button" id="ai-test-new">保存せずに確認</button>
+            <span class="spacer"></span>
+            <button class="btn danger" type="button" id="ai-remove">キーを消す</button>
+          </div>
+        </form>
+        <p class="muted">入力したキーは Pi の data/.env だけに保存され、画面に表示したり、スマホやパソコンに送り返したりはしません。${
+          secure ? '' : '<br><b>この画面は暗号化されていない http で開いています。</b>同じWi-Fiの中だけで使うか、Tailscale の https のアドレスで開いてから入力すると安心です。'
+        }</p>
+      </details>
       <div class="muted">${local}</div></div>`;
+  }
+  async function aiFetch(method, p, body) {
+    const res = await fetch(DB.api('ai/' + p), {
+      method,
+      headers: { 'Content-Type': 'application/json' },
+      body: body ? JSON.stringify(body) : undefined,
+      cache: 'no-store',
+    });
+    const j = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(j.error || `うまくいきませんでした（${res.status}）`);
+    return j;
+  }
+  function showAiStatus(st) {
+    const el = $('#ai-status');
+    if (!el) return;
+    el.innerHTML = st.configured
+      ? `APIキー：<b>設定済み</b>（末尾 ${esc(st.keyHint)}）／モデル：<b>${esc(st.model)}</b>${
+          st.fromEnv ? '<br><span class="muted">キーは環境変数で渡されています。画面で変えても、Pi を再起動すると環境変数のキーに戻ります。</span>' : ''
+        }`
+      : 'APIキー：<b>未設定</b>';
+    const dm = $('#ai-default-model');
+    if (dm && st.defaultModel) dm.textContent = st.defaultModel;
+  }
+  function showAiResult(ok, msg) {
+    const el = $('#ai-result');
+    if (!el) return;
+    el.hidden = false;
+    el.className = 'notice ' + (ok ? 'ok' : 'error');
+    el.textContent = (ok ? '✅ ' : '⚠️ ') + msg;
+  }
+  async function afterAiChange(st) {
+    showAiStatus(st);
+    const before = !!(DB.serverInfo && DB.serverInfo.ai);
+    await DB.refresh();
+    if (before !== !!(DB.serverInfo && DB.serverInfo.ai)) {
+      const msg = $('#ai-result') && $('#ai-result').textContent;
+      const cls = $('#ai-result') && $('#ai-result').className;
+      renderSettings();
+      const el = $('#ai-result');
+      if (el && msg) {
+        el.hidden = false;
+        el.className = cls;
+        el.textContent = msg;
+      }
+    }
+  }
+  function bindAiSettings() {
+    if (DB.mode !== 'server' || !$('#ai-card')) return;
+    aiFetch('GET', 'status')
+      .then(showAiStatus)
+      .catch(() => ($('#ai-status').textContent = 'OpenAI の設定を読み込めませんでした。'));
+    const busy = (btn, on) => {
+      btn.disabled = on;
+      if (on) btn.dataset.label = btn.textContent;
+      btn.textContent = on ? '確認しています…' : btn.dataset.label;
+    };
+    $('#ai-test').addEventListener('click', async (ev) => {
+      busy(ev.target, true);
+      try {
+        const r = await aiFetch('POST', 'test', {});
+        showAiResult(r.ok, r.message);
+      } catch (e) {
+        showAiResult(false, e.message);
+      }
+      busy(ev.target, false);
+    });
+    const form = $('#ai-form');
+    const values = () => ({ password: form.password.value, key: form.key.value.trim(), model: form.model.value.trim() });
+    $('#ai-test-new').addEventListener('click', async (ev) => {
+      const v = values();
+      if (!v.password) return form.password.reportValidity();
+      busy(ev.target, true);
+      try {
+        const r = await aiFetch('POST', 'test', { password: v.password, key: v.key || undefined, model: v.model || undefined });
+        showAiResult(r.ok, r.message);
+      } catch (e) {
+        showAiResult(false, e.message);
+      }
+      busy(ev.target, false);
+    });
+    form.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const v = values();
+      const btn = $('button[type=submit]', form);
+      busy(btn, true);
+      try {
+        const body = { password: v.password };
+        if (v.key) body.key = v.key;
+        if (v.model) body.model = v.model;
+        if (!v.key && !v.model) {
+          showAiResult(false, '新しいAPIキーかモデル名を入れてください。');
+          busy(btn, false);
+          return;
+        }
+        const r = await aiFetch('PUT', 'key', body);
+        if (r.saved) {
+          form.key.value = '';
+          form.password.value = '';
+          showAiResult(r.test.ok, r.test.ok ? '保存しました。' + r.test.message : '保存しました。ただし確認はできませんでした：' + r.test.message);
+          busy(btn, false);
+          await afterAiChange(r.status);
+          return;
+        }
+        showAiResult(false, '保存しませんでした。' + r.test.message);
+      } catch (e) {
+        showAiResult(false, e.message);
+      }
+      busy(btn, false);
+    });
+    $('#ai-remove').addEventListener('click', async () => {
+      const v = values();
+      if (!v.password) return form.password.reportValidity();
+      if (!confirm('サーバーに保存した OpenAI の APIキーを消します。AIでの読み取りは止まり、この端末での読み取りになります。よろしいですか？')) return;
+      try {
+        const r = await aiFetch('DELETE', 'key', { password: v.password });
+        form.password.value = '';
+        showAiResult(true, 'APIキーを消しました。');
+        await afterAiChange(r.status);
+      } catch (e) {
+        showAiResult(false, e.message);
+      }
+    });
   }
   function storageNote() {
     return DB.mode === 'server'
@@ -1161,6 +1303,7 @@
         </div>
       </div>
       ${readerCard()}`;
+    bindAiSettings();
     const aiToggle = $('#use-ai');
     if (aiToggle)
       aiToggle.addEventListener('change', async () => {

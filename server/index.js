@@ -15,7 +15,8 @@
  * （deploy/set-openai-key.sh を使うと、キーを画面に出さずに書き込めます）。
  *   OPENAI_API_KEY=sk-...
  *   OPENAI_MODEL=gpt-5-mini        （省略可）
- * キーはこのサーバーの中だけで使い、スマホやパソコンには送りません。
+ * アプリの「設定」画面からも、管理パスワードを入れて設定・確認できます。
+ * キーはこのサーバーの中だけで使い、スマホやパソコンには送りません。ログにも出しません。
  */
 'use strict';
 
@@ -24,6 +25,7 @@ const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const path = require('node:path');
 const os = require('node:os');
+const crypto = require('node:crypto');
 
 const APP_ROOT = path.resolve(__dirname, '..');
 const PORT = Number(process.env.PORT) || 8094;
@@ -54,10 +56,12 @@ function loadEnv() {
     if (!(key in process.env)) process.env[key] = val;
   }
 }
+const KEY_FROM_ENV = !!process.env.OPENAI_API_KEY; // systemd などで直接渡されたキー（.env より優先）
 loadEnv();
 
 const OPENAI_BASE = (process.env.OPENAI_BASE_URL || 'https://api.openai.com/v1').replace(/\/+$/, '');
-const OPENAI_MODEL = process.env.OPENAI_MODEL || 'gpt-5-mini';
+const DEFAULT_MODEL = 'gpt-5-mini';
+const currentModel = () => process.env.OPENAI_MODEL || DEFAULT_MODEL;
 const AI_TIMEOUT_MS = Number(process.env.OPENAI_TIMEOUT_MS) || 90000;
 const aiEnabled = () => !!process.env.OPENAI_API_KEY && process.env.AI_DISABLED !== '1';
 
@@ -265,7 +269,7 @@ async function analyzeReceipt(body) {
   ].join('\n');
 
   const payload = {
-    model: OPENAI_MODEL,
+    model: currentModel(),
     messages: [
       {
         role: 'user',
@@ -305,9 +309,9 @@ async function analyzeReceipt(body) {
     const hint =
       res.status === 401 ? 'APIキーが正しくないようです。'
         : res.status === 429 ? '利用上限か残高不足の可能性があります。'
-          : res.status === 404 ? `モデル「${OPENAI_MODEL}」を使えないようです。`
+          : res.status === 404 ? `モデル「${currentModel()}」を使えないようです。`
             : '';
-    console.error(`[AI] OpenAI ${res.status}: ${detail.slice(0, 300)}`);
+    console.error(`[AI] OpenAI ${res.status}: ${redact(detail).slice(0, 300)}`);
     throw Object.assign(new Error(`AIでの読み取りに失敗しました（${res.status}）。${hint}`), { status: 502 });
   }
   let out;
@@ -333,8 +337,181 @@ async function analyzeReceipt(body) {
     category: categories.includes(out.category) ? out.category : '',
     items,
     text: String(out.text || '').slice(0, 20000),
-    model: OPENAI_MODEL,
+    model: currentModel(),
   };
+}
+
+// ---------- 管理パスワードとAPIキーの管理 ----------
+
+const ADMIN_FILE = path.join(DATA_DIR, 'admin-password.txt');
+
+/** エラーメッセージなどに混じったAPIキーを伏せる */
+function redact(text) {
+  return String(text || '').replace(/sk-[A-Za-z0-9_*\-]{4,}/g, 'sk-…');
+}
+
+/** 管理パスワード。初回起動時に作り、data/admin-password.txt（持ち主だけが読める）に置く */
+function ensureAdminPassword() {
+  try {
+    const pw = fs.readFileSync(ADMIN_FILE, 'utf8').trim();
+    if (pw) return pw;
+  } catch (e) {
+    /* まだ無い */
+  }
+  const abc = 'abcdefghjkmnpqrstuvwxyz23456789';
+  const bytes = crypto.randomBytes(16);
+  let pw = '';
+  for (let i = 0; i < 16; i++) pw += abc[bytes[i] % abc.length] + (i % 4 === 3 && i < 15 ? '-' : '');
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  fs.writeFileSync(ADMIN_FILE, pw + '\n', { mode: 0o600 });
+  console.log(`管理パスワードを作りました。Pi で cat ${ADMIN_FILE} を実行すると確かめられます。`);
+  return pw;
+}
+function adminPassword() {
+  return ensureAdminPassword();
+}
+
+// まちがったパスワードが続いたら、しばらく断る（総当たりを防ぐ）
+const failures = new Map();
+function checkAdmin(req, password) {
+  const ip = req.socket.remoteAddress || '';
+  const now = Date.now();
+  const f = failures.get(ip) || { n: 0, until: 0, first: now };
+  if (f.until > now) {
+    throw Object.assign(new Error(`パスワードを何度もまちがえたため、${Math.ceil((f.until - now) / 60000)}分ほど待ってからやり直してください`), { status: 429 });
+  }
+  const a = crypto.createHash('sha256').update(String(password || '')).digest();
+  const b = crypto.createHash('sha256').update(adminPassword()).digest();
+  if (crypto.timingSafeEqual(a, b)) {
+    failures.delete(ip);
+    return;
+  }
+  if (now - f.first > 10 * 60000) Object.assign(f, { n: 0, first: now });
+  f.n += 1;
+  if (f.n >= 5) Object.assign(f, { n: 0, first: now, until: now + 10 * 60000 });
+  failures.set(ip, f);
+  throw Object.assign(new Error('管理パスワードがちがいます'), { status: 403 });
+}
+
+function aiStatus() {
+  const key = process.env.OPENAI_API_KEY || '';
+  return {
+    configured: !!key,
+    keyHint: key ? key.slice(-4) : '',
+    model: currentModel(),
+    defaultModel: DEFAULT_MODEL,
+    fromEnv: KEY_FROM_ENV,
+    disabled: process.env.AI_DISABLED === '1',
+  };
+}
+
+/** キーとモデルが使えるかを確かめる（料金のかからない「モデル情報の取得」を使う） */
+async function testOpenAI(key, model) {
+  if (!key) return { ok: false, code: 'nokey', message: 'APIキーが設定されていません' };
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 15000);
+  let res;
+  try {
+    res = await fetch(`${OPENAI_BASE}/models/${encodeURIComponent(model)}`, { headers: { Authorization: 'Bearer ' + key }, signal: ctl.signal });
+  } catch (e) {
+    return { ok: false, code: 'network', message: e.name === 'AbortError' ? 'OpenAI からの応答がありませんでした' : 'OpenAI につながりませんでした（Pi のインターネット接続を確かめてください）' };
+  } finally {
+    clearTimeout(timer);
+  }
+  if (res.ok) return { ok: true, code: 'ok', message: `つながりました。モデル「${model}」を使えます。` };
+  let detail = '';
+  try {
+    detail = ((await res.json()).error || {}).message || '';
+  } catch (e) {
+    /* 本文なし */
+  }
+  if (detail) console.error(`[AI] 接続確認 ${res.status}: ${redact(detail).slice(0, 200)}`);
+  const msg = {
+    401: 'APIキーが正しくありません。',
+    403: 'このキーでは使えません（権限や地域の制限）。',
+    404: `モデル「${model}」を使えません。モデル名を確かめてください。`,
+    429: '利用上限か残高不足のようです。OpenAI の請求設定を確かめてください。',
+  }[res.status];
+  return { ok: false, code: 'http' + res.status, message: msg || `OpenAI からエラーが返りました（${res.status}）。` };
+}
+
+/** data/.env の1行を書き換える（無ければ足す・空なら消す）。ほかの行はそのまま残す */
+async function setEnvLine(name, value) {
+  let lines = [];
+  try {
+    lines = (await fsp.readFile(ENV_FILE, 'utf8')).split(/\r?\n/);
+  } catch (e) {
+    if (e.code !== 'ENOENT') throw e;
+  }
+  const re = new RegExp(`^\\s*(export\\s+)?${name}=`);
+  lines = lines.filter((l) => l && !re.test(l));
+  if (value) lines.push(`${name}=${value}`);
+  const tmp = ENV_FILE + '.tmp-' + process.pid;
+  await fsp.writeFile(tmp, lines.join('\n') + (lines.length ? '\n' : ''), { mode: 0o600 });
+  await fsp.rename(tmp, ENV_FILE);
+  await fsp.chmod(ENV_FILE, 0o600).catch(() => {});
+}
+
+const KEY_RE = /^sk-[A-Za-z0-9_-]{20,300}$/;
+const MODEL_RE = /^[A-Za-z0-9._:-]{1,80}$/;
+
+async function aiAdmin(req, res, action) {
+  const m = req.method;
+  if (action === 'status' && m === 'GET') return send(res, 200, aiStatus());
+
+  if (action === 'test' && m === 'POST') {
+    const body = await readJson(req);
+    let key = process.env.OPENAI_API_KEY || '';
+    const model = body.model ? String(body.model).trim() : currentModel();
+    if (!MODEL_RE.test(model)) return fail(res, 400, 'モデル名に使えない文字が入っています');
+    if (body.key) {
+      // 保存する前の新しいキーを試すときは、管理パスワードが要る
+      checkAdmin(req, body.password);
+      key = String(body.key).trim();
+      if (!KEY_RE.test(key)) return fail(res, 400, 'APIキーの形が違うようです（sk- で始まる文字列です）');
+    }
+    return send(res, 200, await testOpenAI(key, model));
+  }
+
+  if (action === 'key' && m === 'PUT') {
+    const body = await readJson(req);
+    checkAdmin(req, body.password);
+    const key = body.key ? String(body.key).trim() : '';
+    const model = body.model === undefined ? null : String(body.model || '').trim();
+    if (key && !KEY_RE.test(key)) return fail(res, 400, 'APIキーの形が違うようです（sk- で始まる文字列です）');
+    if (model && !MODEL_RE.test(model)) return fail(res, 400, 'モデル名に使えない文字が入っています');
+    if (!key && model === null) return fail(res, 400, 'APIキーかモデル名を入れてください');
+    const useKey = key || process.env.OPENAI_API_KEY || '';
+    const useModel = model === null ? currentModel() : model || DEFAULT_MODEL;
+    const test = await testOpenAI(useKey, useModel);
+    // キーが正しくないと分かったときは保存しない（つながらないだけなら保存する）
+    if (!test.ok && ['http401', 'http403', 'http404', 'nokey'].includes(test.code)) {
+      return send(res, 200, { saved: false, test, status: aiStatus() });
+    }
+    await serial(async () => {
+      await fsp.mkdir(DATA_DIR, { recursive: true });
+      if (key) await setEnvLine('OPENAI_API_KEY', key);
+      if (model !== null) await setEnvLine('OPENAI_MODEL', model);
+    });
+    if (key) process.env.OPENAI_API_KEY = key;
+    if (model !== null) {
+      if (model) process.env.OPENAI_MODEL = model;
+      else delete process.env.OPENAI_MODEL;
+    }
+    console.log(`[設定] 画面から${key ? 'APIキー' : ''}${key && model !== null ? 'と' : ''}${model !== null ? 'モデル' : ''}を更新しました`);
+    return send(res, 200, { saved: true, test, status: aiStatus() });
+  }
+
+  if (action === 'key' && m === 'DELETE') {
+    const body = await readJson(req);
+    checkAdmin(req, body.password);
+    await serial(() => setEnvLine('OPENAI_API_KEY', ''));
+    delete process.env.OPENAI_API_KEY;
+    console.log('[設定] 画面からAPIキーを消しました');
+    return send(res, 200, { saved: true, status: aiStatus() });
+  }
+
+  return fail(res, 404, 'ありません');
 }
 
 // ---------- API ----------
@@ -344,7 +521,16 @@ async function api(req, res, parts) {
   const m = req.method;
 
   if (kind === 'ping' && m === 'GET') {
-    return send(res, 200, { app: 'kaikei-soft', server: true, version: VERSION, host: os.hostname(), ai: aiEnabled(), aiModel: aiEnabled() ? OPENAI_MODEL : '' });
+    return send(res, 200, { app: 'kaikei-soft', server: true, version: VERSION, host: os.hostname(), ai: aiEnabled(), aiModel: aiEnabled() ? currentModel() : '' });
+  }
+
+  if (kind === 'ai') {
+    try {
+      return await aiAdmin(req, res, store);
+    } catch (e) {
+      if (e.status === 403 || e.status === 429) return fail(res, e.status, e.message);
+      throw e;
+    }
   }
 
   if (kind === 'analyze' && m === 'POST') {
@@ -467,6 +653,7 @@ async function serveStatic(req, res, pathname) {
 // ---------- 起動 ----------
 
 function createServer() {
+  ensureAdminPassword();
   return http.createServer(async (req, res) => {
     let pathname;
     try {
@@ -499,6 +686,7 @@ function addresses() {
 
 if (require.main === module) {
   fs.mkdirSync(IMG_DIR, { recursive: true });
+  ensureAdminPassword();
   const server = createServer();
   server.on('error', (e) => {
     if (e.code === 'EADDRINUSE') console.error(`ポート ${PORT} はほかのプログラムが使っています。PORT=別の番号 で起動してください。`);
@@ -509,7 +697,7 @@ if (require.main === module) {
     console.log(`クラブ会計サーバーを起動しました（v${VERSION}）`);
     console.log(`アプリの場所: ${APP_ROOT}`);
     console.log(`データの保存先: ${DATA_DIR}`);
-    console.log(aiEnabled() ? `レシートの読み取り: AI（OpenAI ${OPENAI_MODEL}）` : 'レシートの読み取り: 端末の中（AIのキーは未設定）');
+    console.log(aiEnabled() ? `レシートの読み取り: AI（OpenAI ${currentModel()}）` : 'レシートの読み取り: 端末の中（AIのキーは未設定）');
     for (const ip of addresses()) console.log(`  http://${ip}:${PORT}`);
     console.log(`  http://localhost:${PORT}`);
   });

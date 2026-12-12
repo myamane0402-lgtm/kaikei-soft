@@ -52,7 +52,8 @@ curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash - && sudo apt-ge
 | やりたいこと | コマンド |
 | --- | --- |
 | 最新版に更新する | `./deploy/update.sh` |
-| AI（OpenAI）の APIキーを設定する | `./deploy/set-openai-key.sh` |
+| AI（OpenAI）の APIキーを設定する | 設定画面から、または `./deploy/set-openai-key.sh` |
+| 設定画面の管理パスワードを表示する | `./deploy/admin-password.sh`（作り直すときは `--reset`） |
 | 外出先から HTTPS で使う（Tailscale） | `./deploy/setup-tailscale-https.sh` |
 | 動いているか確かめる | `sudo systemctl status kaikei-soft` |
 | ログを見る | `journalctl -u kaikei-soft -f` |
@@ -71,16 +72,21 @@ curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash - && sudo apt-ge
 APIキーを Pi に設定すると、レシートの写真を Pi 経由で OpenAI に送り、日付・お店・合計金額・品目・ジャンルを読み取ってもらえます。手書きの領収書や、斜めに撮った写真にも強くなります。
 
 1. [OpenAI の APIキーのページ](https://platform.openai.com/api-keys) でキーを作ります（`sk-` で始まる文字列）。使った分だけ OpenAI の料金がかかります。
-2. Pi で次を実行し、キーを貼り付けて Enter を押します。**キーは画面に表示されず、チャットやメールに書く必要もありません。**
+2. キーを Pi に入れます。やり方は2つあり、どちらでも同じです。**キーをチャットやメールに書く必要はありません。**
+   - **設定画面から**：アプリの「⚙️ 設定」→「レシートの読み取り（AI）」→「APIキー・モデルを変える」を開き、管理パスワードと新しいキーを入れて **確認して保存** を押します。保存の前に OpenAI につながるか確かめ、キーが間違っていれば保存しません。再起動は要りません。
+   - **Pi のコマンドで**：`./deploy/set-openai-key.sh` を実行し、キーを貼り付けて Enter を押します（キーは画面に出ません）。
+3. 「⚙️ 設定」に **AI（OpenAI …）で読み取る** が出ていれば使えます。チェックを外すと、AIを使わずに端末の中で読み取ります。
 
-   ```bash
-   ./deploy/set-openai-key.sh
-   ```
+**設定画面でできること**
 
-3. アプリのページを読み込み直し、「⚙️ 設定」の「レシートの読み取りについて」に **AI（OpenAI …）で読み取る** が出ていれば使えます。チェックを外すと、AIを使わずに端末の中で読み取ります。
+- **🔌 接続を確認**：いま保存してあるキーで OpenAI につながるか、モデルが使えるかを確かめます（料金はかかりません）。キーの間違い・残高不足・通信エラーなど、つながらない理由も出ます。
+- **APIキー・モデルを変える**：新しいキーへの更新、モデルの変更、「保存せずに確認」、**キーを消す**。どれも **管理パスワード** が要ります。
+- 画面にはキーの末尾4文字だけを出します。キーそのものは画面にもスマホにも返さず、ログにも残しません。
+- **管理パスワード** は、サーバーを最初に起動したときに自動で作られ、Pi の `data/admin-password.txt` に入っています。インストールや更新の最後にも表示されます。忘れたときは Pi で `./deploy/admin-password.sh` を実行すると見られ、`--reset` で作り直せます。パスワードを5回続けて間違えると、10分間は受け付けません。
+- キーを入れるときは、Tailscale の `https://` のアドレスか、同じ Wi-Fi の中で開いてください（http のまま外から開くと、通信が暗号化されません）。
 
 - キーは Pi の `data/.env`（持ち主だけが読める・Git の管理外）に保存され、Pi のサーバーの中だけで使います。スマホやパソコンには送られません。
-- 使うモデルは既定で `gpt-5-mini` です。変えるときは `./deploy/set-openai-key.sh --model`、今の設定を見るときは `--show`、キーを消すときは `--remove`。
+- 使うモデルは既定で `gpt-5-mini` です。コマンドでは、変えるときは `./deploy/set-openai-key.sh --model`、今の設定を見るときは `--show`、キーを消すときは `--remove`。
 - AIで読めなかったとき（キーの間違い・残高不足・通信エラーなど）は、自動で端末の中での読み取りに切り替わり、画面に理由が出ます。
 - レシートの画像は読み取りのために OpenAI に送られます。OpenAI の API に送ったデータは、初期設定では AI の学習には使われません。
 
@@ -162,7 +168,7 @@ Pi に OpenAI の APIキーを設定しているときは AI（GPT）で読み�
 - ビルド不要の静的サイトです（HTML / CSS / JavaScript のみ）。Pi などで動かすときは、依存パッケージのない小さな Node.js サーバー（`server/index.js`）が画面を配信し、データと画像を保存します。
 - `js/db.js` は起動時に `api/ping` を確かめ、サーバーがあればサーバーに、なければ IndexedDB に保存します。
 - サーバーの環境変数：`PORT`（既定 8094）、`HOST`（既定 0.0.0.0）、`DATA_DIR`（既定 `data/`）、`OPENAI_API_KEY`、`OPENAI_MODEL`（既定 `gpt-5-mini`）、`OPENAI_REASONING_EFFORT`（任意）、`BACKUP_KEEP`（既定 60）。`data/.env` に書いても読み込みます（環境変数が優先）。
-- サーバーの API：`GET /api/ping`、`GET|PUT|DELETE /api/data/{entries|settings}[/:id]`、`GET|PUT|DELETE /api/receipts[/:id]`（画像の本体）、`POST /api/analyze`（AI読み取り）。
+- サーバーの API：`GET /api/ping`、`GET|PUT|DELETE /api/data/{entries|settings}[/:id]`、`GET|PUT|DELETE /api/receipts[/:id]`（画像の本体）、`POST /api/analyze`（AI読み取り）、`GET /api/ai/status`・`POST /api/ai/test`・`PUT|DELETE /api/ai/key`（設定画面の接続確認とキー更新。新しいキーの確認・保存・削除は管理パスワードが必要）。
 - ファイル構成
   - `index.html` … 画面の骨組み
   - `css/style.css` … 見た目（スマホ対応・印刷用）

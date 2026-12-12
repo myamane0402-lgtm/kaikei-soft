@@ -127,7 +127,7 @@ main { max-width: 1100px; margin: 0 auto; padding: 18px 16px 60px; }
 .form-grid label { display: flex; flex-direction: column; gap: 4px; font-size: 0.88rem; color: var(--muted); font-weight: 600; }
 .form-grid .full { grid-column: 1 / -1; }
 .form-grid label.check { flex-direction: row; align-items: center; gap: 8px; color: var(--text); font-weight: 400; }
-input[type="text"], input[type="date"], input[type="search"], input[type="number"], select {
+input[type="text"], input[type="password"], input[type="date"], input[type="search"], input[type="number"], select {
   font: inherit;
   font-size: 1rem;
   color: var(--text);
@@ -377,3 +377,11 @@ table.ledger { width: 100%; border-collapse: collapse; background: var(--card); 
 /* 設定：AI読み取りのスイッチ */
 .card label.check { display: flex; align-items: center; gap: 8px; font-weight: 700; margin: 4px 0 8px; font-size: 0.95rem; }
 .card label.check input { width: 20px; height: 20px; }
+
+/* 設定：OpenAI の接続確認・APIキー */
+.notice.ok { background: #e9f7ef; border-color: #9fd6b4; }
+.ai-status { margin: 10px 0 4px; font-size: 0.92rem; line-height: 1.6; }
+.ai-admin { margin-top: 12px; border-top: 1px dashed var(--line, #ddd); padding-top: 10px; }
+.ai-admin summary { cursor: pointer; font-weight: 700; margin-bottom: 10px; }
+.ai-admin input { font-size: 1rem; }
+.btn-row.wrap { flex-wrap: wrap; }

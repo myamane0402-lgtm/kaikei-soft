@@ -19,4 +19,5 @@ install_unit
 restart_and_check
 echo
 print_urls
+print_admin_password
 c_ok '更新が終わりました。開いている画面は、一度読み込み直してください。'
