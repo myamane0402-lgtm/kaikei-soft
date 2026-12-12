@@ -1,3 +1,5 @@
 node_modules/
 .DS_Store
 *.log
+# Raspberry Pi などで動かしたときのデータとAPIキー（絶対にコミットしない）
+data/

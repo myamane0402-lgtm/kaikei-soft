@@ -1,0 +1,521 @@
+#!/usr/bin/env node
+/*
+ * クラブ会計 — Raspberry Pi などで動かすための小さなサーバー。
+ *
+ * - アプリの画面（index.html / css / js）を配信します。
+ * - 記録・設定・レシート画像をこの機械の data/ フォルダに保存します。
+ *   同じサーバーを開いたスマホやパソコンは、同じデータを見られます。
+ * - 追加のインストール（npm install）は要りません。Node.js 18 以上だけで動きます。
+ *
+ *   node server/index.js            → http://<このPCのIP>:8094
+ *   PORT=8100 node server/index.js  → ポートを変える
+ *   DATA_DIR=/path node server/...  → 保存先を変える
+ *
+ * レシートの読み取りに OpenAI（GPT）を使う場合は、APIキーを data/.env に書きます
+ * （deploy/set-openai-key.sh を使うと、キーを画面に出さずに書き込めます）。
+ *   OPENAI_API_KEY=sk-...
+ *   OPENAI_MODEL=gpt-5-mini        （省略可）
+ * キーはこのサーバーの中だけで使い、スマホやパソコンには送りません。
+ */
+'use strict';
+
+const http = require('node:http');
+const fs = require('node:fs');
+const fsp = require('node:fs/promises');
+const path = require('node:path');
+const os = require('node:os');
+
+const APP_ROOT = path.resolve(__dirname, '..');
+const PORT = Number(process.env.PORT) || 8094;
+const HOST = process.env.HOST || '0.0.0.0';
+const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(APP_ROOT, 'data'));
+const IMG_DIR = path.join(DATA_DIR, 'receipts');
+const BACKUP_DIR = path.join(DATA_DIR, 'backups');
+const BACKUP_KEEP = Number(process.env.BACKUP_KEEP) || 60;
+const ENV_FILE = path.join(DATA_DIR, '.env');
+
+/** data/.env を読んで process.env に入れる（すでに環境変数があるときはそちらを優先） */
+function loadEnv() {
+  let text;
+  try {
+    text = fs.readFileSync(ENV_FILE, 'utf8');
+  } catch (e) {
+    if (e.code !== 'ENOENT') console.error(`[設定] ${ENV_FILE} を読めませんでした（${e.code || e.message}）。ファイルの持ち主と権限を確かめてください。`);
+    return;
+  }
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line || line.startsWith('#')) continue;
+    const i = line.indexOf('=');
+    if (i < 0) continue;
+    const key = line.slice(0, i).replace(/^export\s+/, '').trim();
+    let val = line.slice(i + 1).trim();
+    if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) val = val.slice(1, -1);
+    if (!(key in process.env)) process.env[key] = val;
+  }
+}
+loadEnv();
+
+const OPENAI_BASE = (process.env.OPENAI_BASE_URL || 'https://api.openai.com/v1').replace(/\/+$/, '');
+const OPENAI_MODEL = process.env.OPENAI_MODEL || 'gpt-5-mini';
+const AI_TIMEOUT_MS = Number(process.env.OPENAI_TIMEOUT_MS) || 90000;
+const aiEnabled = () => !!process.env.OPENAI_API_KEY && process.env.AI_DISABLED !== '1';
+
+const VERSION = (() => {
+  try {
+    return require(path.join(APP_ROOT, 'package.json')).version;
+  } catch (e) {
+    return '0';
+  }
+})();
+
+const JSON_LIMIT = 2 * 1024 * 1024; // 記録1件・設定（学習したお店を含む）
+const IMG_LIMIT = 15 * 1024 * 1024; // レシート画像1枚
+const ANALYZE_LIMIT = 20 * 1024 * 1024; // 読み取り依頼（画像を文字にしたもの込み）
+const ID_RE = /^[A-Za-z0-9_-]{1,80}$/;
+const STORES = { entries: 'id', settings: 'key' };
+const IMG_TYPES = { 'image/jpeg': '.jpg', 'image/png': '.png', 'image/webp': '.webp', 'image/gif': '.gif' };
+
+// 配信してよいファイルだけを決めておく（data/ や .git を外に出さないため）
+const STATIC_FILES = new Set(['index.html', 'manifest.webmanifest']);
+const STATIC_DIRS = ['css', 'js', 'icons', 'samples'];
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.webmanifest': 'application/manifest+json; charset=utf-8',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.svg': 'image/svg+xml',
+  '.ico': 'image/x-icon',
+  '.webp': 'image/webp',
+};
+
+// ---------- 保存 ----------
+
+/** 書き込みは1つずつ順番に行う（同時に保存してファイルが壊れないように） */
+let queue = Promise.resolve();
+function serial(fn) {
+  const p = queue.then(fn, fn);
+  queue = p.catch(() => {});
+  return p;
+}
+
+const cache = {};
+async function load(store) {
+  if (cache[store]) return cache[store];
+  const file = path.join(DATA_DIR, store + '.json');
+  try {
+    const obj = JSON.parse(await fsp.readFile(file, 'utf8'));
+    cache[store] = obj && typeof obj === 'object' && !Array.isArray(obj) ? obj : {};
+  } catch (e) {
+    if (e.code !== 'ENOENT') {
+      // 読めないファイルは消さずに残しておき、空から始める
+      const broken = file + '.broken-' + Date.now();
+      await fsp.rename(file, broken).catch(() => {});
+      console.error(`${file} を読めなかったため ${broken} に移しました:`, e.message);
+    }
+    cache[store] = {};
+  }
+  return cache[store];
+}
+
+async function writeAtomic(file, data) {
+  const tmp = file + '.tmp-' + process.pid;
+  const fh = await fsp.open(tmp, 'w');
+  try {
+    await fh.writeFile(data);
+    await fh.sync();
+  } finally {
+    await fh.close();
+  }
+  await fsp.rename(tmp, file);
+}
+
+async function persist(store) {
+  await dailyBackup();
+  await writeAtomic(path.join(DATA_DIR, store + '.json'), JSON.stringify(cache[store]));
+}
+
+/** その日の最初の書き込みの前に、記録と設定の控えを backups/ に残す（画像は除く） */
+let lastBackupDay = '';
+async function dailyBackup() {
+  const d = new Date();
+  const day = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  if (day === lastBackupDay) return;
+  lastBackupDay = day;
+  try {
+    const target = path.join(BACKUP_DIR, day);
+    if (fs.existsSync(target)) return;
+    const have = ['entries', 'settings'].filter((s) => fs.existsSync(path.join(DATA_DIR, s + '.json')));
+    if (!have.length) return;
+    await fsp.mkdir(target, { recursive: true });
+    for (const s of have) await fsp.copyFile(path.join(DATA_DIR, s + '.json'), path.join(target, s + '.json'));
+    const days = (await fsp.readdir(BACKUP_DIR)).filter((n) => /^\d{4}-\d{2}-\d{2}$/.test(n)).sort();
+    for (const old of days.slice(0, Math.max(0, days.length - BACKUP_KEEP))) {
+      await fsp.rm(path.join(BACKUP_DIR, old), { recursive: true, force: true });
+    }
+  } catch (e) {
+    console.error('自動の控えを作れませんでした:', e.message);
+  }
+}
+
+// レシート画像の一覧（id → { type, createdAt }）
+async function imgIndex() {
+  return load('receipt-index');
+}
+function imgPath(id, type) {
+  return path.join(IMG_DIR, id + (IMG_TYPES[type] || '.bin'));
+}
+
+// ---------- HTTP の道具 ----------
+
+function send(res, status, body, headers) {
+  const h = Object.assign({ 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' }, headers || {});
+  if (body === undefined || body === null) {
+    res.writeHead(status, h);
+    return res.end();
+  }
+  if (Buffer.isBuffer(body) || typeof body === 'string') {
+    res.writeHead(status, h);
+    return res.end(body);
+  }
+  h['Content-Type'] = 'application/json; charset=utf-8';
+  res.writeHead(status, h);
+  res.end(JSON.stringify(body));
+}
+const fail = (res, status, msg) => send(res, status, { error: msg });
+
+function readBody(req, limit) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', (c) => {
+      size += c.length;
+      if (size > limit) {
+        reject(Object.assign(new Error('too large'), { status: 413 }));
+        req.destroy();
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
+}
+async function readJson(req, limit) {
+  const buf = await readBody(req, limit || JSON_LIMIT);
+  try {
+    return JSON.parse(buf.toString('utf8'));
+  } catch (e) {
+    throw Object.assign(new Error('bad json'), { status: 400 });
+  }
+}
+
+// ---------- レシートの読み取り（OpenAI） ----------
+
+const RECEIPT_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['is_receipt', 'date', 'store', 'total', 'category', 'items', 'text'],
+  properties: {
+    is_receipt: { type: 'boolean', description: 'レシート・領収書の画像なら true' },
+    date: { type: 'string', description: '日付 YYYY-MM-DD。読めなければ空文字' },
+    store: { type: 'string', description: 'お店・支払先の名前。読めなければ空文字' },
+    total: { type: 'integer', description: '支払った合計金額（税込・円）。読めなければ 0' },
+    category: { type: 'string', description: 'ジャンル。候補の中から1つ' },
+    items: {
+      type: 'array',
+      description: '品目と金額（円）。値引きは負の数',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['name', 'price'],
+        properties: { name: { type: 'string' }, price: { type: 'integer' } },
+      },
+    },
+    text: { type: 'string', description: 'レシートに書かれている文字をそのまま書き起こしたもの' },
+  },
+};
+
+function strList(a, max) {
+  return Array.isArray(a) ? a.map((x) => String(x).slice(0, 40)).filter(Boolean).slice(0, max) : [];
+}
+
+async function analyzeReceipt(body) {
+  const image = String((body && body.image) || '');
+  if (!/^data:image\/(jpeg|png|webp|gif);base64,[A-Za-z0-9+/=]+$/.test(image)) {
+    throw Object.assign(new Error('画像の形式が正しくありません'), { status: 400 });
+  }
+  const cats = strList(body.categories, 60);
+  const categories = cats.length ? cats : ['その他'];
+  const today = /^\d{4}-\d{2}-\d{2}$/.test(String(body.today || '')) ? body.today : new Date().toISOString().slice(0, 10);
+
+  const prompt = [
+    'これは日本のスポーツクラブチームの会計係が撮った、レシートまたは領収書の写真です。',
+    '書かれている内容を読み取り、指定の形式で返してください。',
+    '- date: 購入日を YYYY-MM-DD で。和暦（令和など）は西暦に直す。年が書かれていなければ、今日（' + today + '）以前で最も近い日付にする。読めなければ空文字。',
+    '- store: お店や支払先の名前（支店名を含めてよい）。電話番号や住所は入れない。',
+    '- total: 実際に支払った合計金額（税込）。「お預り」「お釣り」「小計」「消費税」ではなく「合計」の金額。円の整数。',
+    '- items: 品目名と金額。小計・税・合計・お預り・お釣りの行は入れない。',
+    '- category: 次の候補から最も合うものを1つ選ぶ（候補にない言葉は使わない）: ' + categories.join('、'),
+    '- text: 画像の文字を上から順に書き起こす。',
+    '写真がレシートや領収書でない場合は is_receipt を false にし、ほかは空にする。',
+  ].join('\n');
+
+  const payload = {
+    model: OPENAI_MODEL,
+    messages: [
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: prompt },
+          { type: 'image_url', image_url: { url: image, detail: 'high' } },
+        ],
+      },
+    ],
+    response_format: { type: 'json_schema', json_schema: { name: 'receipt', strict: true, schema: RECEIPT_SCHEMA } },
+  };
+  if (process.env.OPENAI_REASONING_EFFORT) payload.reasoning_effort = process.env.OPENAI_REASONING_EFFORT;
+
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), AI_TIMEOUT_MS);
+  let res;
+  try {
+    res = await fetch(OPENAI_BASE + '/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + process.env.OPENAI_API_KEY },
+      body: JSON.stringify(payload),
+      signal: ctl.signal,
+    });
+  } catch (e) {
+    throw Object.assign(new Error(e.name === 'AbortError' ? 'AIの応答に時間がかかりすぎました' : 'AI（OpenAI）につながりませんでした'), { status: 502 });
+  } finally {
+    clearTimeout(timer);
+  }
+  const raw = await res.text();
+  if (!res.ok) {
+    let detail = '';
+    try {
+      detail = (JSON.parse(raw).error || {}).message || '';
+    } catch (e) {
+      /* 本文が JSON でない */
+    }
+    const hint =
+      res.status === 401 ? 'APIキーが正しくないようです。'
+        : res.status === 429 ? '利用上限か残高不足の可能性があります。'
+          : res.status === 404 ? `モデル「${OPENAI_MODEL}」を使えないようです。`
+            : '';
+    console.error(`[AI] OpenAI ${res.status}: ${detail.slice(0, 300)}`);
+    throw Object.assign(new Error(`AIでの読み取りに失敗しました（${res.status}）。${hint}`), { status: 502 });
+  }
+  let out;
+  try {
+    const msg = JSON.parse(raw).choices[0].message;
+    if (msg.refusal) throw new Error('refusal');
+    out = JSON.parse(msg.content);
+  } catch (e) {
+    throw Object.assign(new Error('AIの返事を読み取れませんでした'), { status: 502 });
+  }
+  const date = /^\d{4}-\d{2}-\d{2}$/.test(String(out.date || '')) ? out.date : '';
+  const items = Array.isArray(out.items)
+    ? out.items
+        .slice(0, 100)
+        .map((i) => ({ name: String((i && i.name) || '').slice(0, 100), price: Math.round(Number(i && i.price) || 0) }))
+        .filter((i) => i.name)
+    : [];
+  return {
+    isReceipt: out.is_receipt !== false,
+    date,
+    store: String(out.store || '').slice(0, 200),
+    total: Math.max(0, Math.round(Number(out.total) || 0)),
+    category: categories.includes(out.category) ? out.category : '',
+    items,
+    text: String(out.text || '').slice(0, 20000),
+    model: OPENAI_MODEL,
+  };
+}
+
+// ---------- API ----------
+
+async function api(req, res, parts) {
+  const [kind, store, id] = parts;
+  const m = req.method;
+
+  if (kind === 'ping' && m === 'GET') {
+    return send(res, 200, { app: 'kaikei-soft', server: true, version: VERSION, host: os.hostname(), ai: aiEnabled(), aiModel: aiEnabled() ? OPENAI_MODEL : '' });
+  }
+
+  if (kind === 'analyze' && m === 'POST') {
+    if (!aiEnabled()) return fail(res, 503, 'AIの読み取りは設定されていません');
+    const body = await readJson(req, ANALYZE_LIMIT);
+    try {
+      return send(res, 200, await analyzeReceipt(body));
+    } catch (e) {
+      return fail(res, e.status || 500, e.message || 'AIでの読み取りに失敗しました');
+    }
+  }
+
+  if (kind === 'data' && STORES[store]) {
+    if (id !== undefined && !ID_RE.test(id)) return fail(res, 400, 'IDが正しくありません');
+    const keyName = STORES[store];
+    if (m === 'GET' && id === undefined) return send(res, 200, Object.values(await load(store)));
+    if (m === 'GET') {
+      // 無いときは null を返す（設定がまだ無い、などはよくあることなので 404 にしない）
+      return send(res, 200, JSON.stringify((await load(store))[id] || null), { 'Content-Type': 'application/json; charset=utf-8' });
+    }
+    if (m === 'PUT' && id !== undefined) {
+      const row = await readJson(req);
+      if (!row || typeof row !== 'object' || Array.isArray(row) || row[keyName] !== id) return fail(res, 400, '中身が正しくありません');
+      await serial(async () => {
+        (await load(store))[id] = row;
+        await persist(store);
+      });
+      return send(res, 204);
+    }
+    if (m === 'DELETE') {
+      await serial(async () => {
+        const all = await load(store);
+        if (id === undefined) for (const k of Object.keys(all)) delete all[k];
+        else delete all[id];
+        await persist(store);
+      });
+      return send(res, 204);
+    }
+    return fail(res, 405, 'この操作はできません');
+  }
+
+  if (kind === 'receipts') {
+    if (store !== undefined && !ID_RE.test(store)) return fail(res, 400, 'IDが正しくありません');
+    const idx = await imgIndex();
+    if (m === 'GET' && store === undefined) {
+      return send(res, 200, Object.entries(idx).map(([rid, v]) => ({ id: rid, type: v.type, createdAt: v.createdAt })));
+    }
+    if (m === 'GET') {
+      const meta = idx[store];
+      if (!meta) return fail(res, 404, 'ありません');
+      try {
+        const buf = await fsp.readFile(imgPath(store, meta.type));
+        return send(res, 200, buf, { 'Content-Type': meta.type, 'Cache-Control': 'private, max-age=31536000, immutable' });
+      } catch (e) {
+        return fail(res, 404, 'ありません');
+      }
+    }
+    if (m === 'PUT' && store !== undefined) {
+      const type = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+      if (!IMG_TYPES[type]) return fail(res, 415, '画像の形式に対応していません');
+      const buf = await readBody(req, IMG_LIMIT);
+      const createdAt = Number(req.headers['x-created-at']) || Date.now();
+      await serial(async () => {
+        await fsp.mkdir(IMG_DIR, { recursive: true });
+        const old = idx[store];
+        if (old && old.type !== type) await fsp.rm(imgPath(store, old.type), { force: true });
+        await writeAtomic(imgPath(store, type), buf);
+        idx[store] = { type, createdAt };
+        await persist('receipt-index');
+      });
+      return send(res, 204);
+    }
+    if (m === 'DELETE') {
+      await serial(async () => {
+        const ids = store === undefined ? Object.keys(idx) : [store];
+        for (const rid of ids) {
+          if (idx[rid]) await fsp.rm(imgPath(rid, idx[rid].type), { force: true });
+          delete idx[rid];
+        }
+        await persist('receipt-index');
+      });
+      return send(res, 204);
+    }
+    return fail(res, 405, 'この操作はできません');
+  }
+
+  return fail(res, 404, 'ありません');
+}
+
+// ---------- 画面のファイル ----------
+
+async function serveStatic(req, res, pathname) {
+  if (req.method !== 'GET' && req.method !== 'HEAD') return fail(res, 405, 'この操作はできません');
+  let rel = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
+  rel = path.posix.normalize(rel);
+  const top = rel.split('/')[0];
+  const allowed = STATIC_FILES.has(rel) || (STATIC_DIRS.includes(top) && rel.includes('/'));
+  if (!allowed || rel.includes('..')) return send(res, 404, 'Not found', { 'Content-Type': 'text/plain; charset=utf-8' });
+  const file = path.join(APP_ROOT, rel);
+  try {
+    const st = await fsp.stat(file);
+    if (!st.isFile()) throw new Error('not file');
+    const type = MIME[path.extname(file).toLowerCase()] || 'application/octet-stream';
+    // 更新がすぐ反映されるよう、毎回確認させる（304で軽く済む）
+    const etag = `"${st.size.toString(16)}-${Math.floor(st.mtimeMs).toString(16)}"`;
+    const headers = { 'Content-Type': type, 'Cache-Control': 'no-cache', ETag: etag, 'X-Content-Type-Options': 'nosniff' };
+    if (req.headers['if-none-match'] === etag) {
+      res.writeHead(304, headers);
+      return res.end();
+    }
+    headers['Content-Length'] = st.size;
+    res.writeHead(200, headers);
+    if (req.method === 'HEAD') return res.end();
+    fs.createReadStream(file).pipe(res);
+  } catch (e) {
+    send(res, 404, 'Not found', { 'Content-Type': 'text/plain; charset=utf-8' });
+  }
+}
+
+// ---------- 起動 ----------
+
+function createServer() {
+  return http.createServer(async (req, res) => {
+    let pathname;
+    try {
+      pathname = decodeURIComponent(new URL(req.url, 'http://x').pathname);
+    } catch (e) {
+      return fail(res, 400, 'URLが正しくありません');
+    }
+    try {
+      if (pathname.startsWith('/api/')) {
+        const parts = pathname.slice(5).split('/').filter(Boolean);
+        return await api(req, res, parts);
+      }
+      return await serveStatic(req, res, pathname);
+    } catch (e) {
+      if (e && e.status) return fail(res, e.status, e.status === 413 ? '大きすぎます' : '内容が正しくありません');
+      console.error(e);
+      if (!res.headersSent) fail(res, 500, 'サーバーでエラーが起きました');
+      else res.end();
+    }
+  });
+}
+
+function addresses() {
+  const out = [];
+  for (const list of Object.values(os.networkInterfaces())) {
+    for (const a of list || []) if (a.family === 'IPv4' && !a.internal) out.push(a.address);
+  }
+  return out;
+}
+
+if (require.main === module) {
+  fs.mkdirSync(IMG_DIR, { recursive: true });
+  const server = createServer();
+  server.on('error', (e) => {
+    if (e.code === 'EADDRINUSE') console.error(`ポート ${PORT} はほかのプログラムが使っています。PORT=別の番号 で起動してください。`);
+    else console.error(e);
+    process.exit(1);
+  });
+  server.listen(PORT, HOST, () => {
+    console.log(`クラブ会計サーバーを起動しました（v${VERSION}）`);
+    console.log(`アプリの場所: ${APP_ROOT}`);
+    console.log(`データの保存先: ${DATA_DIR}`);
+    console.log(aiEnabled() ? `レシートの読み取り: AI（OpenAI ${OPENAI_MODEL}）` : 'レシートの読み取り: 端末の中（AIのキーは未設定）');
+    for (const ip of addresses()) console.log(`  http://${ip}:${PORT}`);
+    console.log(`  http://localhost:${PORT}`);
+  });
+  const stop = () => serial(async () => {}).then(() => process.exit(0));
+  process.on('SIGTERM', stop);
+  process.on('SIGINT', stop);
+}
+
+module.exports = { createServer };

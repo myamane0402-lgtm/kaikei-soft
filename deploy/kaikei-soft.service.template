@@ -1,0 +1,23 @@
+[Unit]
+Description=クラブ会計（kaikei-soft）ウェブアプリ
+After=network-online.target
+Wants=network-online.target
+# 短い間隔で落ち続けても、あきらめずに起動し直す
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=__USER__
+WorkingDirectory=__APP_DIR__
+ExecStart=__NODE__ __APP_DIR__/server/index.js
+# 落ちても自動で立ち上がる
+Restart=always
+RestartSec=5
+TimeoutStopSec=20
+Environment=NODE_ENV=production
+Environment=PORT=__PORT__
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

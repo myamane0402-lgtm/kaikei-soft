@@ -65,6 +65,28 @@
     return new Blob([bytes], { type: m[1] });
   }
 
+  function readerCard() {
+    const local = `<p>AIを使わないときは、無料のオープンソースソフト「Tesseract.js」を使って、この端末のブラウザの中で読み取ります。画像や内容は外部に送られず、APIキーや登録も要りません。最初の1回だけ、読み取り用のプログラムと日本語データ（約5MB）をダウンロードします。</p>`;
+    if (DB.mode !== 'server') {
+      return `<div class="card muted small"><h3>レシートの読み取りについて</h3>${local.replace('AIを使わないときは、', '')}</div>`;
+    }
+    const info = DB.serverInfo || {};
+    if (!info.ai) {
+      return `<div class="card small"><h3>レシートの読み取りについて</h3>
+        <p>いまは、この端末の中で読み取っています。OpenAI（GPT）のAPIキーをサーバーに設定すると、AIで読み取れるようになり、手書きの領収書や崩れた写真にも強くなります。設定のしかたは README の「AIで読み取る」を見てください（キーはサーバーの中だけに置き、ここには入力しません）。</p>
+        <div class="muted">${local}</div></div>`;
+    }
+    return `<div class="card small"><h3>レシートの読み取りについて</h3>
+      <label class="check"><input type="checkbox" id="use-ai" ${state.settings.useAI !== false ? 'checked' : ''}> AI（OpenAI ${esc(info.aiModel || 'GPT')}）で読み取る</label>
+      <p>オンにすると、レシートの写真をサーバー経由で OpenAI に送り、日付・お店・金額・品目・ジャンルを読み取ってもらいます。利用量に応じて OpenAI の料金がかかります。APIキーはサーバーの中だけにあり、この画面やスマホには送られません。AIで読めなかったときは、自動でこの端末での読み取りに切り替わります。</p>
+      <div class="muted">${local}</div></div>`;
+  }
+  function storageNote() {
+    return DB.mode === 'server'
+      ? 'データはこのサーバーに保存され、同じアドレスを開いた端末どうしで共有されます。'
+      : 'データはこのブラウザの中だけに保存され、外部には送られません。';
+  }
+
   // ---------- 状態 ----------
   const DEFAULT_SETTINGS = {
     teamName: '',
@@ -110,7 +132,7 @@
     const i = state.entries.findIndex((e) => e.id === entry.id);
     if (i >= 0) state.entries[i] = entry;
     else state.entries.push(entry);
-    if (navigator.storage && navigator.storage.persist && !saveEntry.asked) {
+    if (DB.mode === 'local' && navigator.storage && navigator.storage.persist && !saveEntry.asked) {
       saveEntry.asked = true;
       navigator.storage.persist().catch(() => {});
     }
@@ -370,7 +392,7 @@
             <button class="btn big" data-go="input">✏️ 収入を記録する</button>
             <button class="btn big" data-go="settings">⚙️ 設定をする</button>
           </div>
-          <p class="muted small">データはこのブラウザの中だけに保存され、外部には送られません。</p>
+          <p class="muted small">${storageNote()}</p>
         </div>`;
       $$('[data-go]', el).forEach((b) => b.addEventListener('click', () => go(b.dataset.go)));
       return;
@@ -616,6 +638,48 @@
       state.scanBusy = false;
     }
   }
+  function aiAvailable() {
+    return DB.mode === 'server' && !!(DB.serverInfo && DB.serverInfo.ai) && state.settings.useAI !== false;
+  }
+  /** サーバー経由でAIに読み取ってもらう */
+  async function readWithAI(item, showProgress) {
+    showProgress('AIで読み取っています', 0.2);
+    let tick = 0.2;
+    const timer = setInterval(() => showProgress('AIで読み取っています', (tick = Math.min(0.9, tick + 0.05))), 800);
+    let r;
+    try {
+      const res = await fetch(new URL('api/analyze', location.href), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ image: await blobToDataUrl(item.blob), categories: state.settings.categories.expense, today: todayStr() }),
+      });
+      r = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(r.error || `AIでの読み取りに失敗しました（${res.status}）。`);
+    } finally {
+      clearInterval(timer);
+    }
+    if (!r.isReceipt && !r.total && !r.store) throw new Error('AIはレシートを見つけられませんでした。');
+    // 以前にこのお店で選んだジャンルがあれば、そちらを優先する
+    const cats = state.settings.categories.expense;
+    const rule = (state.settings.storeRules || {})[Cat.storeKey(r.store)];
+    const learned = !!(rule && cats.includes(rule));
+    let category = learned ? rule : r.category;
+    if (!cats.includes(category)) category = Cat.guessCategory({ store: r.store, items: r.items || [], text: r.text || '' }, cats, state.settings.storeRules).category;
+    item.data = {
+      date: r.date || todayStr(),
+      store: r.store || '',
+      amount: r.total || '',
+      category,
+      memo: '',
+      items: Array.isArray(r.items) ? r.items : [],
+      text: r.text || '',
+    };
+    item.hints = { noDate: !r.date, noTotal: !r.total, learned, ai: true };
+    item.status = 'done';
+    renderScanCard(item);
+    renderScanHeader();
+    return true;
+  }
   async function readReceipt(item) {
     item.status = 'reading';
     item.progress = 0;
@@ -627,18 +691,29 @@
       if (item.url) URL.revokeObjectURL(item.url);
       item.url = URL.createObjectURL(item.blob);
       renderScanCard(item);
+      const showProgress = (text, p) => {
+        item.progressText = text;
+        item.progress = p;
+        const card = $('#scan-' + item.id);
+        if (card) {
+          const bar = $('.progress-fill', card);
+          const label = $('.progress-text', card);
+          if (bar) bar.style.width = Math.round(p * 100) + '%';
+          if (label) label.textContent = text;
+        }
+      };
+      // サーバーにAI（OpenAI）のキーが設定されていれば、まずAIで読み取る
+      let aiNote = '';
+      if (aiAvailable()) {
+        try {
+          if (await readWithAI(item, showProgress)) return;
+        } catch (e) {
+          console.warn(e);
+          aiNote = (e && e.message ? e.message : 'AIで読み取れませんでした。') + ' 代わりにこの端末で読み取りました。';
+        }
+      }
       const res = await OCR.recognize(item.blob, {
-        onProgress: (text, p, status) => {
-          item.progressText = text;
-          item.progress = status === 'recognizing text' ? 0.3 + p * 0.7 : Math.min(0.3, p * 0.3);
-          const card = $('#scan-' + item.id);
-          if (card) {
-            const bar = $('.progress-fill', card);
-            const label = $('.progress-text', card);
-            if (bar) bar.style.width = Math.round(item.progress * 100) + '%';
-            if (label) label.textContent = text;
-          }
-        },
+        onProgress: (text, p, status) => showProgress(text, status === 'recognizing text' ? 0.3 + p * 0.7 : Math.min(0.3, p * 0.3)),
       });
       const parsed = Parser.parseReceipt(res.text);
       const guess = Cat.guessCategory(parsed, state.settings.categories.expense, state.settings.storeRules);
@@ -656,6 +731,7 @@
         noTotal: !parsed.total,
         learned: guess.learned,
         lowConf: res.confidence < 50,
+        aiNote,
       };
       item.status = 'done';
     } catch (e) {
@@ -695,18 +771,19 @@
       const dup = d.amount ? findDuplicate(d.date, d.amount) : null;
       form = `
         ${item.error ? `<div class="notice error">⚠️ ${esc(item.error)} 内容を手で入力して保存することもできます。</div>` : ''}
+        ${h.aiNote ? `<div class="notice">${esc(h.aiNote)}</div>` : ''}
         ${h.lowConf ? `<div class="notice">文字がはっきり読み取れなかったかもしれません。内容をよく確認してください。</div>` : ''}
         <div class="form-grid">
           <label>日付${h.noDate ? '<span class="hint">読み取れなかったので今日の日付です</span>' : ''}<input type="date" class="f-date" value="${esc(d.date)}" required></label>
           <label>金額（円）${h.noTotal ? '<span class="hint">読み取れませんでした</span>' : ''}<input type="text" inputmode="numeric" class="f-amount big-input" value="${esc(d.amount)}" placeholder="例: 1200" required></label>
           <label class="full">お店・支払先<input type="text" class="f-store" value="${esc(d.store)}" placeholder="例: スポーツショップ○○"></label>
-          <label>ジャンル<span class="hint ok">${h.learned ? '以前の選択から自動で選びました' : '自動で選びました'}</span>
+          <label>ジャンル<span class="hint ok">${h.learned ? '以前の選択から自動で選びました' : h.ai ? 'AIが選びました' : '自動で選びました'}</span>
             <select class="f-cat">${categoryOptions('expense', d.category)}</select></label>
           <label>メモ<input type="text" class="f-memo" value="${esc(d.memo)}" placeholder="例: 練習用ボール"></label>
         </div>
         ${itemsEditorHtml(d.items)}
         <div class="dup-warn">${dup ? `<div class="notice">⚠️ 同じ日付・同じ金額の支出がすでにあります（${esc(dup.payee || dup.category)}）。二重登録に気をつけてください。</div>` : ''}</div>
-        <details class="raw"><summary>読み取った文字を見る</summary><pre>${esc(d.text || '（なし）')}</pre></details>
+        <details class="raw"><summary>${h.ai ? 'AIが読み取った文字を見る' : '読み取った文字を見る'}</summary><pre>${esc(d.text || '（なし）')}</pre></details>
         <div class="btn-row">
           <button class="btn primary" data-act="save">💾 保存する</button>
           <button class="btn" data-act="discard">取り消す</button>
@@ -1069,7 +1146,11 @@
       </div>
       <div class="card">
         <h3>データの保存と引き継ぎ</h3>
-        <p>データは<b>このブラウザの中だけ</b>に保存されています。別のパソコンやスマホでは見られません。役員の引き継ぎや端末の買い替えのときは、「バックアップを保存」したファイルを新しい端末で「バックアップから戻す」で読み込んでください。</p>
+        ${
+          DB.mode === 'server'
+            ? `<p>データは<b>サーバー（${esc((DB.serverInfo && DB.serverInfo.host) || 'Raspberry Pi')}）</b>に保存されています。同じアドレスを開いたスマホやパソコンから、同じデータを見たり記録したりできます。念のため、ときどき「バックアップを保存」でファイルにも残しておくと安心です。</p>`
+            : `<p>データは<b>このブラウザの中だけ</b>に保存されています。別のパソコンやスマホでは見られません。役員の引き継ぎや端末の買い替えのときは、「バックアップを保存」したファイルを新しい端末で「バックアップから戻す」で読み込んでください。</p>`
+        }
         <p class="muted small">最後にバックアップを保存した日: ${st.lastBackup ? fmtDate(new Date(st.lastBackup).toISOString().slice(0, 10)) : 'まだありません'}</p>
         <div class="btn-row wrap">
           <button class="btn primary" id="backup">💾 バックアップを保存</button>
@@ -1079,10 +1160,14 @@
           <button class="btn danger" id="wipe">すべてのデータを消す</button>
         </div>
       </div>
-      <div class="card muted small">
-        <h3>レシートの読み取りについて</h3>
-        <p>読み取りは、無料のオープンソースソフト「Tesseract.js」を使って、このブラウザの中で行います。画像や内容が外部のサーバーに送られることはなく、APIキーや登録も必要ありません。最初の1回だけ、読み取り用のプログラムと日本語データ（約5MB）をダウンロードします。</p>
-      </div>`;
+      ${readerCard()}`;
+    const aiToggle = $('#use-ai');
+    if (aiToggle)
+      aiToggle.addEventListener('change', async () => {
+        st.useAI = aiToggle.checked;
+        await saveSettings();
+        toast(aiToggle.checked ? 'AIで読み取ります' : 'この端末で読み取ります');
+      });
     $('#basic-form').addEventListener('submit', async (ev) => {
       ev.preventDefault();
       const f = ev.target;
@@ -1217,12 +1302,16 @@
     toast('バックアップを保存しました');
     if (state.view === 'settings') renderSettings();
   }
+  function safeId(v) {
+    const s = String(v == null ? '' : v).replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 80);
+    return s || null;
+  }
   function cleanEntry(e) {
     if (!e || typeof e !== 'object') return null;
     const date = String(e.date || '');
     if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return null;
     return {
-      id: String(e.id || DB.newId()).slice(0, 80),
+      id: safeId(e.id) || DB.newId(),
       type: e.type === 'income' ? 'income' : 'expense',
       date,
       category: String(e.category || 'その他').slice(0, 40),
@@ -1230,7 +1319,7 @@
       amount: Math.max(0, toInt(e.amount)),
       memo: String(e.memo || '').slice(0, 500),
       items: Array.isArray(e.items) ? e.items.slice(0, 200).map((i) => ({ name: String((i && i.name) || '').slice(0, 100), price: toInt(i && i.price) })) : [],
-      receiptId: e.receiptId ? String(e.receiptId).slice(0, 80) : null,
+      receiptId: safeId(e.receiptId),
       ocrText: e.ocrText ? String(e.ocrText).slice(0, 20000) : '',
       createdAt: Number(e.createdAt) || Date.now(),
       updatedAt: Number(e.updatedAt) || Date.now(),
@@ -1245,13 +1334,13 @@
     }
     if (!data || data.app !== 'kaikei-soft' || !Array.isArray(data.entries)) return toast('このアプリのバックアップファイルではないようです');
     const entries = data.entries.map(cleanEntry).filter(Boolean);
-    if (!confirm(`${entries.length}件の記録を読み込みます。今このブラウザにあるデータは置き換えられます。よろしいですか？`)) return;
+    if (!confirm(`${entries.length}件の記録を読み込みます。今保存されているデータは置き換えられます。よろしいですか？`)) return;
     await DB.clear('entries');
     await DB.clear('receipts');
     imageUrls.clear();
     for (const r of Array.isArray(data.receipts) ? data.receipts : []) {
       const blob = await dataUrlToBlob(r && r.data);
-      if (blob && r.id) await DB.put('receipts', { id: String(r.id).slice(0, 80), blob, createdAt: Date.now() });
+      if (blob && safeId(r.id)) await DB.put('receipts', { id: safeId(r.id), blob, createdAt: Date.now() });
     }
     for (const e of entries) await DB.put('entries', e);
     const s = data.settings && typeof data.settings === 'object' ? data.settings : {};
@@ -1340,12 +1429,32 @@
   // ---------- はじめの準備 ----------
   async function init() {
     try {
+      await DB.ready;
       await loadAll();
     } catch (e) {
       console.error(e);
       document.getElementById('main').innerHTML =
-        '<div class="notice error">データを保存する場所（IndexedDB）を使えませんでした。プライベートブラウズを終了するか、別のブラウザで開いてください。</div>';
+        DB.mode === 'server'
+          ? '<div class="notice error">サーバーからデータを読み込めませんでした。Wi-Fiとサーバーの電源を確かめて、ページを開き直してください。</div>'
+          : '<div class="notice error">データを保存する場所（IndexedDB）を使えませんでした。プライベートブラウズを終了するか、別のブラウザで開いてください。</div>';
       return;
+    }
+    // 保存に失敗したとき（サーバーにつながらないなど）は、画面に知らせる
+    window.addEventListener('unhandledrejection', (ev) => {
+      const msg = ev.reason && ev.reason.message;
+      if (msg && /サーバー/.test(msg)) toast(msg);
+    });
+    // サーバーに保存しているときは、ほかの端末で記録した分を、画面に戻ったときに読み込み直す
+    if (DB.mode === 'server') {
+      document.addEventListener('visibilitychange', async () => {
+        if (document.visibilityState !== 'visible' || state.scanBusy || modal().open) return;
+        try {
+          await loadAll();
+          if (['home', 'ledger', 'receipts'].includes(state.view)) render();
+        } catch (e) {
+          /* つながらないときは今の表示のまま */
+        }
+      });
     }
     $$('.tab').forEach((t) => t.addEventListener('click', () => go(t.dataset.view)));
     window.addEventListener('popstate', () => {

@@ -373,3 +373,7 @@ table.ledger { width: 100%; border-collapse: collapse; background: var(--card); 
   .pr-break { break-before: page; }
   .muted { color: #444; }
 }
+
+/* 設定：AI読み取りのスイッチ */
+.card label.check { display: flex; align-items: center; gap: 8px; font-weight: 700; margin: 4px 0 8px; font-size: 0.95rem; }
+.card label.check input { width: 20px; height: 20px; }

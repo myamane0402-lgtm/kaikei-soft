@@ -13,13 +13,78 @@
 - 📄 **CSV書き出し**：Excel でそのまま開ける形で書き出せます。
 - 💾 **バックアップ**：レシート画像ごと1つのファイルに保存し、別の端末や次の会計係に引き継げます。
 
-APIキーや会員登録は不要です。データとレシート画像は**使っているブラウザの中だけ**に保存され、外部のサーバーには送られません。
+使い方は2通りあります。
+
+- **Raspberry Pi で動かす（おすすめ）**：データとレシート画像は Pi に保存され、スマホとパソコンで同じ帳簿を見られます。OpenAI の APIキーを Pi に設定すれば、レシートを **AI（GPT）で読み取れます**。
+- **GitHub Pages やファイルで開く**：データとレシート画像は**使っているブラウザの中だけ**に保存されます。APIキーや会員登録は要りません。
 
 ---
 
 ## 開き方
 
-### 方法1：GitHub Pages で公開して開く（おすすめ・スマホでも使えます）
+### 方法1：Raspberry Pi で動かす（おすすめ）
+
+[device_war](https://github.com/myamane0402-lgtm/device_war) と同じしくみ（Node.js のサーバー ＋ systemd の自動起動 ＋ 更新スクリプト ＋ Tailscale の HTTPS）で動きます。device_war と同じ Pi に入れても、ポート（8094）と HTTPS のポート（8443）が重ならないようにしてあります。
+
+**必要なもの**：Raspberry Pi（Raspberry Pi OS）と、Node.js 18 以上。`npm install` は要りません。
+
+```bash
+# 1. ダウンロード
+git clone https://github.com/myamane0402-lgtm/kaikei-soft.git
+cd kaikei-soft
+
+# 2. インストールと自動起動の設定（途中で sudo のパスワードを聞かれます）
+./deploy/install-raspberrypi.sh
+```
+
+リポジトリを非公開にしている場合は、GitHub にログインできる状態で clone してください。
+
+終わると `http://<PiのIPアドレス>:8094` が表示されます。同じWi-Fiにつないだスマホやパソコンのブラウザで開いてください。電源を入れ直しても自動で立ち上がります。
+
+Node.js が入っていないときは、先に次を実行します。
+
+```bash
+curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash - && sudo apt-get install -y nodejs
+```
+
+**よく使うコマンド**
+
+| やりたいこと | コマンド |
+| --- | --- |
+| 最新版に更新する | `./deploy/update.sh` |
+| AI（OpenAI）の APIキーを設定する | `./deploy/set-openai-key.sh` |
+| 外出先から HTTPS で使う（Tailscale） | `./deploy/setup-tailscale-https.sh` |
+| 動いているか確かめる | `sudo systemctl status kaikei-soft` |
+| ログを見る | `journalctl -u kaikei-soft -f` |
+| 自動起動をやめる | `./deploy/uninstall-raspberrypi.sh` |
+
+**データの場所**：記録と設定は `data/entries.json`・`data/settings.json`、レシート画像は `data/receipts/` に保存されます。毎日最初の保存の前に、記録と設定の控えを `data/backups/日付/` に自動で残します（60日分）。`data/` は Git の管理外なので、更新しても消えません。念のため、アプリの「💾 バックアップを保存」でもときどきファイルに残してください（レシート画像も入ります）。
+
+**外出先から使う（Tailscale）**：Pi とスマホに [Tailscale](https://tailscale.com/) を入れて同じアカウントでログインし、Pi で `./deploy/setup-tailscale-https.sh` を実行すると、`https://<Piの名前>.<テイルネット名>.ts.net:8443` で開けるようになります。見られるのは自分の Tailscale につないだ端末だけです。ルーターのポート開放はしないでください（このアプリにはログイン機能がないため、だれでも帳簿を見られてしまいます）。
+
+スマホでは、開いたページをブラウザのメニューから「ホーム画面に追加」すると、アプリのように使えます。
+
+> すでに GitHub Pages や別のブラウザで使っていたデータは、そちらで「💾 バックアップを保存」したファイルを、Pi のページの「📂 バックアップから戻す」で読み込むと移せます。
+
+### AI（OpenAI の GPT）でレシートを読み取る（Pi で動かすとき）
+
+APIキーを Pi に設定すると、レシートの写真を Pi 経由で OpenAI に送り、日付・お店・合計金額・品目・ジャンルを読み取ってもらえます。手書きの領収書や、斜めに撮った写真にも強くなります。
+
+1. [OpenAI の APIキーのページ](https://platform.openai.com/api-keys) でキーを作ります（`sk-` で始まる文字列）。使った分だけ OpenAI の料金がかかります。
+2. Pi で次を実行し、キーを貼り付けて Enter を押します。**キーは画面に表示されず、チャットやメールに書く必要もありません。**
+
+   ```bash
+   ./deploy/set-openai-key.sh
+   ```
+
+3. アプリのページを読み込み直し、「⚙️ 設定」の「レシートの読み取りについて」に **AI（OpenAI …）で読み取る** が出ていれば使えます。チェックを外すと、AIを使わずに端末の中で読み取ります。
+
+- キーは Pi の `data/.env`（持ち主だけが読める・Git の管理外）に保存され、Pi のサーバーの中だけで使います。スマホやパソコンには送られません。
+- 使うモデルは既定で `gpt-5-mini` です。変えるときは `./deploy/set-openai-key.sh --model`、今の設定を見るときは `--show`、キーを消すときは `--remove`。
+- AIで読めなかったとき（キーの間違い・残高不足・通信エラーなど）は、自動で端末の中での読み取りに切り替わり、画面に理由が出ます。
+- レシートの画像は読み取りのために OpenAI に送られます。OpenAI の API に送ったデータは、初期設定では AI の学習には使われません。
+
+### 方法2：GitHub Pages で公開して開く
 
 1. このリポジトリの GitHub のページで **Settings** → 左のメニューの **Pages** を開きます。
 2. 「Build and deployment」の **Source** を「Deploy from a branch」にします。
@@ -30,7 +95,7 @@ APIキーや会員登録は不要です。データとレシート画像は**使
 
 > 公開されるのはアプリのプログラムだけです。入力した会計データやレシート画像は、各自のブラウザの中だけに保存され、ほかの人からは見えません。
 
-### 方法2：パソコンでファイルを直接開く
+### 方法3：パソコンでファイルを直接開く
 
 1. GitHub のページで緑色の **Code** ボタン → **Download ZIP** を押してダウンロードし、ZIP を展開します。
 2. 中にある `index.html` を **Google Chrome** か **Microsoft Edge** で開きます（ダブルクリックで開けます）。
@@ -77,6 +142,8 @@ APIキーや会員登録は不要です。データとレシート画像は**使
 
 ## データの保存と引き継ぎ（大切）
 
+Raspberry Pi で動かしているときは、データは Pi に保存されます（上の「データの場所」を見てください）。ここからは、GitHub Pages やファイルで開いたときの話です。
+
 - データは**そのブラウザの中だけ**に保存されます。別のパソコンやスマホでは見られません。
 - ブラウザの「閲覧データの削除」をすると消えてしまうことがあります。**ときどき「⚙️ 設定」→「💾 バックアップを保存」をしてください。**（30日以上保存していないと、ホームにお知らせが出ます）
 - 役員の引き継ぎや端末の買い替えのときは、バックアップのファイル（`会計バックアップ_日付.json`）を渡し、新しい端末で「📂 バックアップから戻す」を押して読み込んでください。
@@ -84,7 +151,7 @@ APIキーや会員登録は不要です。データとレシート画像は**使
 
 ## レシートの読み取りのしくみ
 
-読み取りには、無料のオープンソースソフト [Tesseract.js](https://github.com/naptha/tesseract.js) を使い、**ブラウザの中だけで**文字を読み取ります。画像がどこかに送られることはありません。読み取りプログラムと日本語データは、初回だけインターネット（jsDelivr）から読み込み、その後はブラウザに保存されます。
+Pi に OpenAI の APIキーを設定しているときは AI（GPT）で読み取ります（上の「AI でレシートを読み取る」）。それ以外は、無料のオープンソースソフト [Tesseract.js](https://github.com/naptha/tesseract.js) を使い、**ブラウザの中だけで**文字を読み取ります。画像がどこかに送られることはありません。読み取りプログラムと日本語データは、初回だけインターネット（jsDelivr）から読み込み、その後はブラウザに保存されます。
 
 レシートの状態によっては読み間違えることがあるので、保存する前に金額と日付を確認してください。iPhone の HEIC 形式の写真がパソコンで開けないときは、JPEG に変換するか、スマホから直接読み取ってください。
 
@@ -92,7 +159,10 @@ APIキーや会員登録は不要です。データとレシート画像は**使
 
 ## 開発者向けメモ
 
-- ビルド不要の静的サイトです（HTML / CSS / JavaScript のみ）。
+- ビルド不要の静的サイトです（HTML / CSS / JavaScript のみ）。Pi などで動かすときは、依存パッケージのない小さな Node.js サーバー（`server/index.js`）が画面を配信し、データと画像を保存します。
+- `js/db.js` は起動時に `api/ping` を確かめ、サーバーがあればサーバーに、なければ IndexedDB に保存します。
+- サーバーの環境変数：`PORT`（既定 8094）、`HOST`（既定 0.0.0.0）、`DATA_DIR`（既定 `data/`）、`OPENAI_API_KEY`、`OPENAI_MODEL`（既定 `gpt-5-mini`）、`OPENAI_REASONING_EFFORT`（任意）、`BACKUP_KEEP`（既定 60）。`data/.env` に書いても読み込みます（環境変数が優先）。
+- サーバーの API：`GET /api/ping`、`GET|PUT|DELETE /api/data/{entries|settings}[/:id]`、`GET|PUT|DELETE /api/receipts[/:id]`（画像の本体）、`POST /api/analyze`（AI読み取り）。
 - ファイル構成
   - `index.html` … 画面の骨組み
   - `css/style.css` … 見た目（スマホ対応・印刷用）
@@ -100,6 +170,9 @@ APIキーや会員登録は不要です。データとレシート画像は**使
   - `js/parser.js` … 読み取った文字から日付・お店・金額・品目を取り出す処理
   - `js/categories.js` … ジャンルの初期値と自動仕分けのルール
   - `js/ocr.js` … 画像の前処理と Tesseract.js の呼び出し
-  - `js/db.js` … ブラウザ内保存（IndexedDB）
+  - `js/db.js` … 保存（サーバー、または IndexedDB）
+  - `server/index.js` … Pi などで動かすサーバー（画面の配信・保存・AI読み取り）
+  - `deploy/` … Raspberry Pi 用のインストール・更新・解除・APIキー設定・Tailscale HTTPS のスクリプト
+  - `manifest.webmanifest`・`icons/` … ホーム画面に追加したときのアイコン
   - `samples/` … 試しに読み取れるサンプルのレシート画像（架空のお店です）
 - テスト：`npm test`（Node.js 18 以上。レシート解析と自動仕分けのテスト）
