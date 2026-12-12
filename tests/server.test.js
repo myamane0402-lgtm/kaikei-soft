@@ -9,10 +9,19 @@ const http = require('node:http');
 
 const DATA = fs.mkdtempSync(path.join(os.tmpdir(), 'kaikei-test-'));
 let lastAI = null;
+const modelChecks = [];
 const mock = http.createServer((req, res) => {
   let body = '';
   req.on('data', (c) => (body += c));
   req.on('end', () => {
+    if (req.method === 'GET' && req.url.startsWith('/v1/models/')) {
+      // 接続確認：sk-bad… は 401、models/no-such は 404
+      modelChecks.push(req.headers.authorization);
+      const bad = /sk-bad/.test(req.headers.authorization || '');
+      const missing = req.url.endsWith('/no-such');
+      res.writeHead(bad ? 401 : missing ? 404 : 200, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify(bad ? { error: { message: 'Incorrect API key provided: ' + req.headers.authorization.slice(7) } } : { id: 'x' }));
+    }
     lastAI = { auth: req.headers.authorization, body: JSON.parse(body) };
     const out = { is_receipt: true, date: '2026-05-03', store: 'テスト商店', total: 1500, category: 'ありえない分類', items: [{ name: 'ボール', price: 1500 }], text: '合計 1500' };
     res.writeHead(200, { 'content-type': 'application/json' });
@@ -98,4 +107,99 @@ test('AIでの読み取り：キーはサーバーから送り、ジャンルは
   // 画像でないものは断る
   const bad = await fetch(base + '/api/analyze', { method: 'POST', body: JSON.stringify({ image: 'https://example.com/a.jpg' }) });
   assert.equal(bad.status, 400);
+});
+
+// ---------- 設定画面：OpenAI の接続確認・APIキー更新 ----------
+
+const NEW_KEY = 'sk-proj-NEWkey_for-tests-0123456789wxyz';
+const BAD_KEY = 'sk-bad-key-for-tests-000000000000abcd';
+const pw = () => fs.readFileSync(path.join(DATA, 'admin-password.txt'), 'utf8').trim();
+const call = async (method, p, body) => {
+  const r = await fetch(base + '/api/ai/' + p, { method, body: body ? JSON.stringify(body) : undefined });
+  return { status: r.status, text: await r.text() };
+};
+
+test('状態の確認ではキーの末尾4文字だけを返す', async () => {
+  const r = await call('GET', 'status');
+  assert.equal(r.status, 200);
+  const j = JSON.parse(r.text);
+  assert.equal(j.configured, true);
+  assert.equal(j.keyHint, 'ests');
+  assert.equal(j.model, 'gpt-5-mini');
+  assert.ok(!r.text.includes('sk-test'));
+});
+
+test('いまのキーで接続確認（パスワードは要らない）', async () => {
+  const r = await call('POST', 'test', {});
+  const j = JSON.parse(r.text);
+  assert.equal(j.ok, true);
+  assert.equal(modelChecks.at(-1), 'Bearer sk-test-key-for-unit-tests');
+  const bad = JSON.parse((await call('POST', 'test', { model: 'no-such' })).text);
+  assert.equal(bad.ok, false);
+  assert.equal(bad.code, 'http404');
+});
+
+test('新しいキーを試す・保存するには管理パスワードが要る', async () => {
+  assert.equal((await call('POST', 'test', { key: NEW_KEY })).status, 403);
+  assert.equal((await call('PUT', 'key', { key: NEW_KEY, password: 'wrong' })).status, 403);
+  assert.equal((await call('DELETE', 'key', {})).status, 403);
+  assert.equal(fs.readFileSync(path.join(DATA, '.env'), 'utf8'), 'SECRET=1');
+  // 形のおかしいキーは断る
+  assert.equal((await call('PUT', 'key', { key: 'abc', password: pw() })).status, 400);
+});
+
+test('まちがったキーは保存しない', async () => {
+  const r = await call('PUT', 'key', { key: BAD_KEY, password: pw() });
+  const j = JSON.parse(r.text);
+  assert.equal(j.saved, false);
+  assert.equal(j.test.code, 'http401');
+  assert.ok(!r.text.includes(BAD_KEY));
+  assert.equal(fs.readFileSync(path.join(DATA, '.env'), 'utf8'), 'SECRET=1');
+  assert.equal(process.env.OPENAI_API_KEY, 'sk-test-key-for-unit-tests');
+});
+
+test('正しいキーは data/.env（持ち主だけ読める）に保存され、すぐ使われる', async () => {
+  const r = await call('PUT', 'key', { key: NEW_KEY, model: 'gpt-5', password: pw() });
+  const j = JSON.parse(r.text);
+  assert.equal(j.saved, true);
+  assert.equal(j.test.ok, true);
+  assert.equal(j.status.keyHint, 'wxyz');
+  assert.equal(j.status.model, 'gpt-5');
+  assert.ok(!r.text.includes(NEW_KEY));
+  const envFile = path.join(DATA, '.env');
+  assert.match(fs.readFileSync(envFile, 'utf8'), /^OPENAI_API_KEY=sk-proj-NEWkey_for-tests-0123456789wxyz$/m);
+  assert.match(fs.readFileSync(envFile, 'utf8'), /^OPENAI_MODEL=gpt-5$/m);
+  assert.match(fs.readFileSync(envFile, 'utf8'), /^SECRET=1$/m); // ほかの行は残す
+  if (process.platform !== 'win32') assert.equal(fs.statSync(envFile).mode & 0o777, 0o600);
+  // 再起動しなくても、読み取りに新しいキーとモデルが使われる
+  await fetch(base + '/api/analyze', { method: 'POST', body: JSON.stringify({ image: 'data:image/jpeg;base64,/9j/AA==', categories: ['用具費'] }) });
+  assert.equal(lastAI.auth, 'Bearer ' + NEW_KEY);
+  assert.equal(lastAI.body.model, 'gpt-5');
+  const ping = await (await fetch(base + '/api/ping')).json();
+  assert.equal(ping.aiModel, 'gpt-5');
+  // モデルだけ変える（キーはそのまま）
+  const m = JSON.parse((await call('PUT', 'key', { model: 'gpt-5-mini', password: pw() })).text);
+  assert.equal(m.saved, true);
+  assert.equal(m.status.keyHint, 'wxyz');
+  assert.match(fs.readFileSync(envFile, 'utf8'), /^OPENAI_MODEL=gpt-5-mini$/m);
+});
+
+test('キーを消すと AI は止まる', async () => {
+  const r = await call('DELETE', 'key', { password: pw() });
+  assert.equal(r.status, 200);
+  assert.equal(JSON.parse(r.text).status.configured, false);
+  assert.ok(!/OPENAI_API_KEY/.test(fs.readFileSync(path.join(DATA, '.env'), 'utf8')));
+  assert.equal((await (await fetch(base + '/api/ping')).json()).ai, false);
+  assert.equal(JSON.parse((await call('POST', 'test', {})).text).code, 'nokey');
+});
+
+test('パスワードを5回まちがえると、しばらく断る', async () => {
+  for (let i = 0; i < 5; i++) assert.equal((await call('DELETE', 'key', { password: 'nope' })).status, 403);
+  assert.equal((await call('DELETE', 'key', { password: pw() })).status, 429);
+});
+
+test('管理パスワードとキーは配信されない', async () => {
+  for (const p of ['/data/admin-password.txt', '/data/.env', '/admin-password.txt']) {
+    assert.equal((await fetch(base + p)).status, 404, p);
+  }
 });

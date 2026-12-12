@@ -37,7 +37,10 @@ c_head '完了'
 echo '電源を入れ直しても、自動で立ち上がります。'
 print_urls
 echo
-echo 'AI（OpenAI）で読み取る : ./deploy/set-openai-key.sh'
+print_admin_password
+echo
+echo 'AI（OpenAI）で読み取る : 設定画面から、または ./deploy/set-openai-key.sh'
+echo '管理パスワードの表示   : ./deploy/admin-password.sh'
 echo 'HTTPSで外から使う      : ./deploy/setup-tailscale-https.sh'
 echo "状態の確認             : sudo systemctl status ${SERVICE_NAME}"
 echo "ログの確認             : journalctl -u ${SERVICE_NAME} -f"

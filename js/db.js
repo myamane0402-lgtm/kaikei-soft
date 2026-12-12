@@ -139,6 +139,18 @@
     }
   }
   const ready = detect();
+  /** サーバーの情報（AIのキーがあるかなど）を読み直す */
+  async function refresh() {
+    await ready;
+    if (mode !== 'server') return serverInfo;
+    try {
+      const res = await fetch(api('ping'), { cache: 'no-store' });
+      if (res.ok) serverInfo = await res.json();
+    } catch (e) {
+      /* そのまま */
+    }
+    return serverInfo;
+  }
   const backend = async () => {
     await ready;
     return mode === 'server' ? remote : local;
@@ -146,6 +158,8 @@
 
   const KaikeiDB = {
     ready,
+    refresh,
+    api,
     get mode() {
       return mode;
     },

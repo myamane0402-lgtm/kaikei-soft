@@ -81,3 +81,19 @@ print_urls() {
   fi
   return 0
 }
+
+# 設定画面でAPIキーを変えるときの「管理パスワード」を表示する
+# （サーバーが最初の起動で data/admin-password.txt に作ります）
+print_admin_password() {
+  local f="${DATA_DIR}/admin-password.txt" i
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    [ -s "$f" ] && break
+    sleep 1
+  done
+  if [ -s "$f" ]; then
+    echo "設定画面の管理パスワード : $(cat "$f")"
+    echo "  （APIキーを画面から変えるときに使います。${f} にも書いてあります）"
+  else
+    c_warn "管理パスワードのファイルがまだできていません: ${f}"
+  fi
+}
