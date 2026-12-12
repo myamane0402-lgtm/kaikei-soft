@@ -62,7 +62,9 @@ loadEnv();
 const OPENAI_BASE = (process.env.OPENAI_BASE_URL || 'https://api.openai.com/v1').replace(/\/+$/, '');
 const DEFAULT_MODEL = 'gpt-5-mini';
 const currentModel = () => process.env.OPENAI_MODEL || DEFAULT_MODEL;
-const AI_TIMEOUT_MS = Number(process.env.OPENAI_TIMEOUT_MS) || 90000;
+const AI_TIMEOUT_MS = Number(process.env.OPENAI_TIMEOUT_MS) || 150000;
+// 直近のAI読み取りの結果（設定画面で原因を確かめるため。キーや画像は持たない）
+let lastAnalyze = null;
 const aiEnabled = () => !!process.env.OPENAI_API_KEY && process.env.AI_DISABLED !== '1';
 
 const VERSION = (() => {
@@ -281,7 +283,9 @@ async function analyzeReceipt(body) {
     ],
     response_format: { type: 'json_schema', json_schema: { name: 'receipt', strict: true, schema: RECEIPT_SCHEMA } },
   };
-  if (process.env.OPENAI_REASONING_EFFORT) payload.reasoning_effort = process.env.OPENAI_REASONING_EFFORT;
+  // GPT-5 系は考える量を「low」にして速く返してもらう（読み取りには十分。環境変数で変えられる）
+  const effort = process.env.OPENAI_REASONING_EFFORT || (/^(gpt-5|o\d)/.test(payload.model) ? 'low' : '');
+  if (effort && effort !== 'none') payload.reasoning_effort = effort;
 
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), AI_TIMEOUT_MS);
@@ -312,7 +316,9 @@ async function analyzeReceipt(body) {
           : res.status === 404 ? `モデル「${currentModel()}」を使えないようです。`
             : '';
     console.error(`[AI] OpenAI ${res.status}: ${redact(detail).slice(0, 300)}`);
-    throw Object.assign(new Error(`AIでの読み取りに失敗しました（${res.status}）。${hint}`), { status: 502 });
+    // 原因が分かるように、OpenAI の説明も短く添える（キーらしい文字は伏せる）
+    const why = !hint && detail ? `OpenAI の説明：${redact(detail).replace(/\s+/g, ' ').slice(0, 160)}` : '';
+    throw Object.assign(new Error(`AIでの読み取りに失敗しました（${res.status}）。${hint}${why}`), { status: 502 });
   }
   let out;
   try {
@@ -339,6 +345,20 @@ async function analyzeReceipt(body) {
     text: String(out.text || '').slice(0, 20000),
     model: currentModel(),
   };
+}
+
+/** AI読み取りを行い、結果（成功・失敗とかかった時間）を覚えておく */
+async function analyzeAndRecord(body) {
+  const t0 = Date.now();
+  try {
+    const out = await analyzeReceipt(body);
+    lastAnalyze = { at: new Date().toISOString(), ok: true, ms: Date.now() - t0, model: currentModel(), message: '読み取れました' };
+    return out;
+  } catch (e) {
+    if (e.status === 400) throw e; // 送られた画像の形がおかしいだけ（OpenAI には聞いていない）
+    lastAnalyze = { at: new Date().toISOString(), ok: false, ms: Date.now() - t0, model: currentModel(), message: redact(e.message).slice(0, 300) };
+    throw e;
+  }
 }
 
 // ---------- 管理パスワードとAPIキーの管理 ----------
@@ -402,6 +422,7 @@ function aiStatus() {
     defaultModel: DEFAULT_MODEL,
     fromEnv: KEY_FROM_ENV,
     disabled: process.env.AI_DISABLED === '1',
+    last: lastAnalyze,
   };
 }
 
@@ -537,7 +558,7 @@ async function api(req, res, parts) {
     if (!aiEnabled()) return fail(res, 503, 'AIの読み取りは設定されていません');
     const body = await readJson(req, ANALYZE_LIMIT);
     try {
-      return send(res, 200, await analyzeReceipt(body));
+      return send(res, 200, await analyzeAndRecord(body));
     } catch (e) {
       return fail(res, e.status || 500, e.message || 'AIでの読み取りに失敗しました');
     }

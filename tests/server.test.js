@@ -10,6 +10,7 @@ const http = require('node:http');
 const DATA = fs.mkdtempSync(path.join(os.tmpdir(), 'kaikei-test-'));
 let lastAI = null;
 const modelChecks = [];
+let fail400 = false;
 const mock = http.createServer((req, res) => {
   let body = '';
   req.on('data', (c) => (body += c));
@@ -23,6 +24,10 @@ const mock = http.createServer((req, res) => {
       return res.end(JSON.stringify(bad ? { error: { message: 'Incorrect API key provided: ' + req.headers.authorization.slice(7) } } : { id: 'x' }));
     }
     lastAI = { auth: req.headers.authorization, body: JSON.parse(body) };
+    if (fail400) {
+      res.writeHead(400, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({ error: { message: "Unsupported parameter: 'foo' is not supported with this model." } }));
+    }
     const out = { is_receipt: true, date: '2026-05-03', store: 'テスト商店', total: 1500, category: 'ありえない分類', items: [{ name: 'ボール', price: 1500 }], text: '合計 1500' };
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify(out) } }] }));
@@ -107,6 +112,27 @@ test('AIでの読み取り：キーはサーバーから送り、ジャンルは
   // 画像でないものは断る
   const bad = await fetch(base + '/api/analyze', { method: 'POST', body: JSON.stringify({ image: 'https://example.com/a.jpg' }) });
   assert.equal(bad.status, 400);
+  // GPT-5 系は考える量を low にして速く返してもらう
+  assert.equal(lastAI.body.reasoning_effort, 'low');
+});
+
+test('AI読み取りの失敗は理由が分かり、設定画面に前回の結果が出る', async () => {
+  let st = await (await fetch(base + '/api/ai/status')).json();
+  assert.equal(st.last.ok, true);
+  fail400 = true;
+  try {
+    const image = 'data:image/jpeg;base64,' + Buffer.from('fake').toString('base64');
+    const r = await fetch(base + '/api/analyze', { method: 'POST', body: JSON.stringify({ image }) });
+    assert.equal(r.status, 502);
+    const j = await r.json();
+    assert.match(j.error, /400/);
+    assert.match(j.error, /Unsupported parameter/);
+    st = await (await fetch(base + '/api/ai/status')).json();
+    assert.equal(st.last.ok, false);
+    assert.match(st.last.message, /Unsupported parameter/);
+  } finally {
+    fail400 = false;
+  }
 });
 
 // ---------- 設定画面：OpenAI の接続確認・APIキー更新 ----------
@@ -203,3 +229,4 @@ test('管理パスワードとキーは配信されない', async () => {
     assert.equal((await fetch(base + p)).status, 404, p);
   }
 });
+
