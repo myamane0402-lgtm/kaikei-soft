@@ -170,6 +170,18 @@
       return new Promise((resolve) => canvas.toBlob((b) => resolve(b || blob), 'image/jpeg', 0.82));
     },
 
+    /** 前処理用に、写真を向きを直した canvas にする（長い辺 3000px まで） */
+    async photoCanvas(blob, rotation) {
+      const bmp = await toBitmap(blob);
+      return drawToCanvas(bmp, 3000, rotation);
+    },
+
+    /** canvas を JPEG の Blob にする */
+    toJpeg(canvas, maxSide, quality) {
+      const c = maxSide && Math.max(canvas.width, canvas.height) > maxSide ? drawToCanvas(canvas, maxSide, 0) : canvas;
+      return new Promise((resolve) => c.toBlob((b) => resolve(b), 'image/jpeg', quality || 0.9));
+    },
+
     /** 読み取りプログラムを先に準備しておく */
     warmUp() {
       return getWorker();
@@ -177,8 +189,9 @@
 
     /**
      * 画像から文字を読み取る
-     * @param {Blob} blob 画像
-     * @param {{rotation?: number, onProgress?: Function}} opts
+     * @param {Blob|null} blob 画像（opts.canvas があるときは使わない）
+     * @param {{rotation?: number, onProgress?: Function, canvas?: HTMLCanvasElement}} opts
+     *   canvas: 前処理（切り抜き・白黒化）が済んだ画像。そのまま読み取る
      * @returns {Promise<{text: string, confidence: number}>}
      */
     async recognize(blob, opts) {
@@ -187,8 +200,11 @@
       try {
         if (progressHandler) progressHandler('読み取りプログラムを準備しています', 0, 'start');
         const worker = await getWorker();
-        const bmp = await toBitmap(blob);
-        const canvas = enhance(drawToCanvas(bmp, 2200, o.rotation, 1400));
+        let canvas = o.canvas;
+        if (!canvas) {
+          const bmp = await toBitmap(blob);
+          canvas = enhance(drawToCanvas(bmp, 2200, o.rotation, 1400));
+        }
         const { data } = await worker.recognize(canvas);
         return { text: data.text || '', confidence: data.confidence || 0 };
       } finally {

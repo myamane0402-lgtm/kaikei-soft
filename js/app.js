@@ -8,6 +8,7 @@
   const Cat = window.KaikeiCategories;
   const Parser = window.KaikeiParser;
   const OCR = window.KaikeiOCR;
+  const Prep = window.KaikeiPrep;
 
   // ---------- 小さな道具 ----------
   const $ = (sel, el) => (el || document).querySelector(sel);
@@ -66,7 +67,7 @@
   }
 
   function readerCard() {
-    const local = `<p>AIを使わないときは、無料のオープンソースソフト「Tesseract.js」を使って、この端末のブラウザの中で読み取ります。画像や内容は外部に送られず、APIキーや登録も要りません。最初の1回だけ、読み取り用のプログラムと日本語データ（約5MB）をダウンロードします。</p>`;
+    const local = `<p>AIを使わないときは、無料のオープンソースソフト「Tesseract.js」を使って、この端末のブラウザの中で読み取ります。読み取りの前に「OpenCV」で写真からレシートの部分を切り抜き、傾きや影を直して文字をくっきりさせます。画像や内容は外部に送られず、APIキーや登録も要りません。最初の1回だけ、読み取り用のプログラムと日本語データ（約5MB）、OpenCV（約10MB）をダウンロードします。</p>`;
     if (DB.mode !== 'server') {
       return `<div class="card muted small"><h3>レシートの読み取りについて</h3>${local.replace('AIを使わないときは、', '')}</div>`;
     }
@@ -120,6 +121,13 @@
           st.fromEnv ? '<br><span class="muted">キーは環境変数で渡されています。画面で変えても、Pi を再起動すると環境変数のキーに戻ります。</span>' : ''
         }`
       : 'APIキー：<b>未設定</b>';
+    if (st.last) {
+      const t = new Date(st.last.at);
+      const when = `${t.getMonth() + 1}/${t.getDate()} ${String(t.getHours()).padStart(2, '0')}:${String(t.getMinutes()).padStart(2, '0')}`;
+      el.innerHTML += `<br>前回のAI読み取り（${esc(when)}）：${
+        st.last.ok ? `<b>成功</b>（${Math.round(st.last.ms / 1000)}秒）` : `<b class="exp">失敗</b> ${esc(st.last.message)}`
+      }`;
+    }
     const dm = $('#ai-default-model');
     if (dm && st.defaultModel) dm.textContent = st.defaultModel;
   }
@@ -772,6 +780,8 @@
     if (state.scanBusy) return;
     state.scanBusy = true;
     try {
+      // 画面を開いたあとでキーが設定・変更されていることがあるので、読み取りの前に確かめ直す
+      if (DB.mode === 'server') await DB.refresh();
       let item;
       while ((item = state.scan.slice().reverse().find((s) => s.status === 'queued'))) {
         await readReceipt(item);
@@ -781,22 +791,44 @@
     }
   }
   function aiAvailable() {
-    return DB.mode === 'server' && !!(DB.serverInfo && DB.serverInfo.ai) && state.settings.useAI !== false;
+    return !aiUnavailableReason();
+  }
+  /** AIを使わない理由（使えるときは空） */
+  function aiUnavailableReason() {
+    if (DB.mode !== 'server') return 'このページは Pi のサーバーを通さずに開いているため、AIは使えません。';
+    if (!(DB.serverInfo && DB.serverInfo.ai)) return 'Pi に OpenAI の APIキーが設定されていないため、AIは使いませんでした（設定画面から入れられます）。';
+    if (state.settings.useAI === false) return '設定で「AIで読み取る」をオフにしているため、AIは使いませんでした。';
+    return '';
   }
   /** サーバー経由でAIに読み取ってもらう */
-  async function readWithAI(item, showProgress) {
-    showProgress('AIで読み取っています', 0.2);
-    let tick = 0.2;
-    const timer = setInterval(() => showProgress('AIで読み取っています', (tick = Math.min(0.9, tick + 0.05))), 800);
-    let r;
+  async function callAnalyze(blob) {
+    const ctl = new AbortController();
+    const stop = setTimeout(() => ctl.abort(), 170000);
     try {
-      const res = await fetch(new URL('api/analyze', location.href), {
+      const res = await fetch(DB.api('analyze'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ image: await blobToDataUrl(item.blob), categories: state.settings.categories.expense, today: todayStr() }),
+        body: JSON.stringify({ image: await blobToDataUrl(blob), categories: state.settings.categories.expense, today: todayStr() }),
+        signal: ctl.signal,
       });
-      r = await res.json().catch(() => ({}));
+      const r = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(r.error || `AIでの読み取りに失敗しました（${res.status}）。`);
+      return r;
+    } catch (e) {
+      if (e.name === 'AbortError') throw new Error('AIの返事が来ませんでした（時間切れ）。');
+      if (e instanceof TypeError) throw new Error('Pi のサーバーにつながりませんでした。');
+      throw e;
+    } finally {
+      clearTimeout(stop);
+    }
+  }
+  async function readWithAI(item, showProgress, blob) {
+    showProgress('AIで読み取っています（10〜30秒ほど）', 0.2);
+    let tick = 0.2;
+    const timer = setInterval(() => showProgress('AIで読み取っています（10〜30秒ほど）', (tick = Math.min(0.92, tick + 0.02))), 800);
+    let r;
+    try {
+      r = await callAnalyze(blob || item.blob);
     } finally {
       clearInterval(timer);
     }
@@ -816,7 +848,7 @@
       items: Array.isArray(r.items) ? r.items : [],
       text: r.text || '',
     };
-    item.hints = { noDate: !r.date, noTotal: !r.total, learned, ai: true };
+    item.hints = { noDate: !r.date, noTotal: !r.total, learned, ai: true, reader: 'ai', readBy: 'AI（' + (r.model || 'GPT') + '）' };
     item.status = 'done';
     renderScanCard(item);
     renderScanHeader();
@@ -844,17 +876,32 @@
           if (label) label.textContent = text;
         }
       };
+      const useAI = aiAvailable();
+      // 写真からレシートの部分を切り抜き、まっすぐに直して、文字をくっきりさせる（OpenCV）
+      let prep = null;
+      try {
+        const photo = await OCR.photoCanvas(item.file, item.rotation);
+        prep = await Prep.prepare(photo, { onProgress: (t) => showProgress(t, 0.1) });
+        if (item.prepUrl) URL.revokeObjectURL(item.prepUrl);
+        item.prepUrl = URL.createObjectURL(await OCR.toJpeg(useAI ? prep.color : prep.ocr, 2000, 0.85));
+      } catch (e) {
+        console.warn('前処理に失敗しました', e);
+      }
       // サーバーにAI（OpenAI）のキーが設定されていれば、まずAIで読み取る
       let aiNote = '';
-      if (aiAvailable()) {
+      if (useAI) {
         try {
-          if (await readWithAI(item, showProgress)) return;
+          const blob = prep ? await OCR.toJpeg(prep.color, 2000, 0.9) : item.blob;
+          if (await readWithAI(item, showProgress, blob)) return;
         } catch (e) {
           console.warn(e);
           aiNote = (e && e.message ? e.message : 'AIで読み取れませんでした。') + ' 代わりにこの端末で読み取りました。';
         }
+      } else {
+        aiNote = DB.mode === 'server' ? aiUnavailableReason() : '';
       }
       const res = await OCR.recognize(item.blob, {
+        canvas: prep ? prep.ocr : undefined,
         onProgress: (text, p, status) => showProgress(text, status === 'recognizing text' ? 0.3 + p * 0.7 : Math.min(0.3, p * 0.3)),
       });
       const parsed = Parser.parseReceipt(res.text);
@@ -874,6 +921,8 @@
         learned: guess.learned,
         lowConf: res.confidence < 50,
         aiNote,
+        reader: 'local',
+        readBy: 'この端末（Tesseract' + (prep ? (prep.engine === 'opencv' ? '＋OpenCVで補正' : '＋簡易補正') : '') + '）',
       };
       item.status = 'done';
     } catch (e) {
@@ -913,6 +962,7 @@
       const dup = d.amount ? findDuplicate(d.date, d.amount) : null;
       form = `
         ${item.error ? `<div class="notice error">⚠️ ${esc(item.error)} 内容を手で入力して保存することもできます。</div>` : ''}
+        ${h.readBy ? `<div class="read-by ${h.reader === 'ai' ? 'ai' : 'local'}">${h.reader === 'ai' ? '🤖' : '📱'} 読み取り：${esc(h.readBy)}</div>` : ''}
         ${h.aiNote ? `<div class="notice">${esc(h.aiNote)}</div>` : ''}
         ${h.lowConf ? `<div class="notice">文字がはっきり読み取れなかったかもしれません。内容をよく確認してください。</div>` : ''}
         <div class="form-grid">
@@ -925,7 +975,9 @@
         </div>
         ${itemsEditorHtml(d.items)}
         <div class="dup-warn">${dup ? `<div class="notice">⚠️ 同じ日付・同じ金額の支出がすでにあります（${esc(dup.payee || dup.category)}）。二重登録に気をつけてください。</div>` : ''}</div>
-        <details class="raw"><summary>${h.ai ? 'AIが読み取った文字を見る' : '読み取った文字を見る'}</summary><pre>${esc(d.text || '（なし）')}</pre></details>
+        <details class="raw"><summary>${h.ai ? 'AIが読み取った文字を見る' : '読み取った文字を見る'}</summary>${
+          item.prepUrl ? `<p class="muted small">読み取りに使った画像（切り抜き・補正したもの）：</p><img class="prep-img" src="${item.prepUrl}" alt="読み取りに使った画像" data-act="zoom-prep">` : ''
+        }<pre>${esc(d.text || '（なし）')}</pre></details>
         <div class="btn-row">
           <button class="btn primary" data-act="save">💾 保存する</button>
           <button class="btn" data-act="discard">取り消す</button>
@@ -941,6 +993,8 @@
       <div class="scan-form">${form}</div>`;
     const zoom = $('[data-act=zoom]', card);
     if (zoom) zoom.addEventListener('click', () => showImage(item.url));
+    const zoomPrep = $('[data-act=zoom-prep]', card);
+    if (zoomPrep) zoomPrep.addEventListener('click', () => showImage(item.prepUrl));
     $('[data-act=rotate]', card).addEventListener('click', () => {
       item.rotation = (item.rotation + 90) % 360;
       item.status = 'queued';
@@ -998,6 +1052,7 @@
       items: d.items.filter((i) => i.name || i.price),
       receiptId,
       ocrText: d.text || '',
+      readBy: (item.hints && item.hints.readBy) || '',
     };
     await saveEntry(entry);
     if (entry.payee) {
@@ -1163,6 +1218,7 @@
             <label>メモ<input type="text" class="f-memo" value="${esc(e.memo || '')}"></label>
           </div>
           ${itemsEditorHtml(e.items)}
+          ${e.readBy ? `<p class="muted small">読み取り：${esc(e.readBy)}</p>` : ''}
           ${e.ocrText ? `<details class="raw"><summary>読み取った文字を見る</summary><pre>${esc(e.ocrText)}</pre></details>` : ''}
           <div class="btn-row">
             <button class="btn primary" data-act="save">💾 保存する</button>
@@ -1464,6 +1520,7 @@
       items: Array.isArray(e.items) ? e.items.slice(0, 200).map((i) => ({ name: String((i && i.name) || '').slice(0, 100), price: toInt(i && i.price) })) : [],
       receiptId: safeId(e.receiptId),
       ocrText: e.ocrText ? String(e.ocrText).slice(0, 20000) : '',
+      readBy: e.readBy ? String(e.readBy).slice(0, 80) : '',
       createdAt: Number(e.createdAt) || Date.now(),
       updatedAt: Number(e.updatedAt) || Date.now(),
     };

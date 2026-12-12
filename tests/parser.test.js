@@ -112,3 +112,13 @@ test('覚えたお店のジャンルを優先する', () => {
   assert.equal(g.category, '消耗品');
   assert.equal(g.learned, true);
 });
+
+test('令和がOCRで崩れても日付を読める', () => {
+  assert.equal(P.findDate(['信和8年10月12日']), '2026-10-12');
+  assert.equal(P.findDate(['今和8年1月5日']), '2026-01-05');
+});
+
+test('お店の名前の前後についた記号を取る', () => {
+  assert.equal(P.findStore(['| スポーツショップ ミナト', '2026年11月23日']), 'スポーツショップ ミナト');
+  assert.equal(P.findStore(['_ みなと市スポーツセンター']), 'みなと市スポーツセンター');
+});

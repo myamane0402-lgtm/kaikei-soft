@@ -88,7 +88,7 @@
   function findDate(lines, today) {
     const now = today || new Date();
     for (const line of lines) {
-      let m = line.match(/(令\s*和|R)\s*(元|\d{1,2})\s*[年.\/]\s*(\d{1,2})\s*[月.\/]\s*(\d{1,2})/);
+      let m = line.match(/([令今合信冷]\s*和|R)\s*(元|\d{1,2})\s*[年.\/]\s*(\d{1,2})\s*[月.\/]\s*(\d{1,2})/);
       if (m) {
         const y = 2018 + (m[2] === '元' ? 1 : parseInt(m[2], 10));
         const r = validDate(y, +m[3], +m[4]);
@@ -175,7 +175,8 @@
     });
     const hinted = candidates.find((l) => STORE_HINT.test(l));
     const pick = hinted || candidates[0] || '';
-    return cleanName(pick.replace(/\s*(様式|御中)$/, ''));
+    // 紙のふちや影が「| _ " '」のような記号に読まれることがあるので、前後の記号を取る
+    return cleanName(pick.replace(/\s*(様式|御中)$/, '').replace(/^[|_"'`~^,;!?\[\]{}<>\\/=+\s]+/, '').replace(/[|_"'`~^,;!?\[\]{}<>\\/=+\s]+$/, ''));
   }
 
   /** 品目（商品名と値段）を探す */

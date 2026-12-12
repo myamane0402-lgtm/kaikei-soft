@@ -385,3 +385,8 @@ table.ledger { width: 100%; border-collapse: collapse; background: var(--card); 
 .ai-admin summary { cursor: pointer; font-weight: 700; margin-bottom: 10px; }
 .ai-admin input { font-size: 1rem; }
 .btn-row.wrap { flex-wrap: wrap; }
+.read-by { display: inline-block; font-size: 0.85rem; font-weight: 700; border-radius: 999px; padding: 3px 10px; margin: 0 0 8px; }
+.read-by.ai { background: #e8f1fd; color: #1d5fae; }
+.read-by.local { background: #f1f3f6; color: #555; }
+.prep-img { display: block; max-width: 100%; max-height: 360px; margin: 6px 0; border: 1px solid var(--line); border-radius: 6px; cursor: zoom-in; }
+.ai-status b.exp { color: var(--exp); }
