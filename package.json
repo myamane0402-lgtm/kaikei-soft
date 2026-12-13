@@ -1,11 +1,11 @@
 {
   "name": "kaikei-soft",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "private": true,
   "description": "クラブチーム向けのレシート読み取り会計ウェブアプリ",
   "scripts": {
     "start": "node server/index.js",
-    "test": "node --test tests/parser.test.js tests/server.test.js"
+    "test": "node --test tests/parser.test.js tests/server.test.js tests/xlsx.test.js"
   },
   "engines": {
     "node": ">=18"

@@ -1078,7 +1078,8 @@
         <select id="lg-order" aria-label="並び順"><option value="asc">古い順</option><option value="desc">新しい順</option></select>
         <span class="spacer"></span>
         ${selTop}
-        <button class="btn" id="lg-csv">📄 CSV（Excel）で書き出す</button>
+        <button class="btn primary" id="lg-xlsx">📊 Excelでダウンロード</button>
+        <button class="btn" id="lg-csv">📄 CSV</button>
       </div>
       ${sel ? '' : dupNoticeHtml(dup, (e) => inPeriod(e))}
       <div class="summary-line">${nCounted}件${nExcl ? `（ほかに集計から除外 ${nExcl}件）` : ''}　収入 <b class="inc">${yen(inc)}</b>　支出 <b class="exp">${yen(exp)}</b>　差引 <b>${yen(inc - exp)}</b>${
@@ -1107,6 +1108,7 @@
     });
     $$('[data-group]', el).forEach((b) => b.addEventListener('click', () => ((f.group = b.dataset.group === '1'), renderLedger())));
     $('#lg-csv').addEventListener('click', () => exportCsv(sorted(list, 'asc')));
+    $('#lg-xlsx').addEventListener('click', () => exportXlsx(sorted(list, 'asc'), state.period, ledgerFilterLabel()));
     bindEntryRows(el);
     bindSelect(el);
   }
@@ -1859,6 +1861,7 @@
         <div class="btn-row wrap">
           <button class="btn primary" id="backup">💾 バックアップを保存</button>
           <label class="btn file-btn">📂 バックアップから戻す<input type="file" id="restore" accept="application/json,.json" hidden></label>
+          <button class="btn" id="xlsx-all">📊 全データをExcelでダウンロード</button>
           <button class="btn" id="csv-all">📄 全データをCSVで書き出す</button>
           <span class="spacer"></span>
           <button class="btn danger" id="wipe">すべてのデータを消す</button>
@@ -1954,6 +1957,7 @@
     $('#backup').addEventListener('click', backup);
     $('#restore').addEventListener('change', (ev) => ev.target.files[0] && restore(ev.target.files[0]));
     $('#csv-all').addEventListener('click', () => exportCsv(sorted(state.entries, 'asc')));
+    $('#xlsx-all').addEventListener('click', () => exportXlsx(sorted(state.entries, 'asc'), 'all', ''));
     $('#wipe').addEventListener('click', async () => {
       const ans = prompt('すべての記録・レシート画像・設定を消します。元に戻せません。\n消す場合は「けす」と入力してください。');
       if (ans !== 'けす') return;
@@ -1993,6 +1997,140 @@
     const csv = '﻿' + [head, ...rows].map((r) => r.map(csvCell).join(',')).join('\r\n');
     download(`会計_${(state.settings.teamName || 'クラブ').replace(/[\\/:*?"<>|]/g, '')}_${todayStr()}.csv`, new Blob([csv], { type: 'text/csv' }));
     toast(`${list.length}件を書き出しました`);
+  }
+  /** 帳簿の絞り込み（種類・ジャンル・検索）を短い文にする。絞り込みがなければ空 */
+  function ledgerFilterLabel() {
+    const f = state.ledger;
+    const parts = [];
+    if (f.type !== 'all') parts.push(f.type === 'income' ? '収入のみ' : '支出のみ');
+    if (f.category) parts.push(`ジャンル「${f.category}」`);
+    if (f.q.trim()) parts.push(`検索「${f.q.trim()}」`);
+    return parts.join('・');
+  }
+  /** 帳簿・集計・月別の3つのシートがある Excel ファイルを作ってダウンロードする */
+  function exportXlsx(list, p, filterLabel) {
+    const X = window.KaikeiXlsx;
+    if (!X) return toast('Excelの書き出し機能を読み込めませんでした。ページを開き直してください');
+    const st = state.settings;
+    const team = st.teamName || 'クラブ';
+    const r = periodRange(p);
+    const pLabel = periodLabel(p);
+    const rangeText = r ? `${fmtDate(r.start)} 〜 ${fmtDate(r.end)}` : '全期間';
+    const madeText = `作成日 ${fmtDate(todayStr())}`;
+    const yenCell = (v) => (v === '' || v == null ? '' : { v: Number(v) || 0, t: 'num', s: 'yen' });
+
+    // 1) 帳簿（明細）
+    const head = ['日付', '時刻', '種類', 'ジャンル', 'お店・相手', 'メモ', '収入', '支出', '集計', '品目', 'レシート画像'].map((v) => ({ v, s: 'head' }));
+    const rows = [
+      [{ v: `${team}　帳簿（${pLabel}）`, s: 'title' }],
+      [{ v: `期間 ${rangeText}${filterLabel ? '　絞り込み：' + filterLabel : ''}　${madeText}`, s: 'muted' }],
+      head,
+    ];
+    list.forEach((e) => {
+      const inc = e.type === 'income';
+      rows.push([
+        { v: e.date, t: 'date' },
+        e.time || '',
+        inc ? '収入' : '支出',
+        e.category || '',
+        e.payee || '',
+        e.memo || '',
+        inc ? yenCell(e.amount) : '',
+        inc ? '' : yenCell(e.amount),
+        e.excluded ? '除外' : '',
+        (e.items || []).map((i) => `${i.name} ${i.price}`).join(' / '),
+        e.receiptId ? 'あり' : '',
+      ]);
+    });
+    const first = 4;
+    const last = rows.length;
+    const incSum = list.filter((e) => e.type === 'income').reduce((a, e) => a + amt(e), 0);
+    const expSum = list.filter((e) => e.type !== 'income').reduce((a, e) => a + amt(e), 0);
+    const nExcl = list.filter((e) => e.excluded).length;
+    const sumF = (col) => (last >= first ? `SUMIFS(${col}${first}:${col}${last},I${first}:I${last},"<>除外")` : '0');
+    rows.push([
+      { v: `合計（${list.length - nExcl}件${nExcl ? `・除外${nExcl}件は含まない` : ''}）`, s: 'total' },
+      { v: '', s: 'total' },
+      { v: '', s: 'total' },
+      { v: '', s: 'total' },
+      { v: '', s: 'total' },
+      { v: '差引', s: 'total' },
+      { f: sumF('G'), v: incSum, s: 'totalYen' },
+      { f: sumF('H'), v: expSum, s: 'totalYen' },
+      { v: '', s: 'total' },
+      { v: '', s: 'total' },
+      { v: '', s: 'total' },
+    ]);
+    const totalRow = rows.length;
+    rows.push(['', '', '', '', '', { v: '収入 − 支出', s: 'total' }, { f: `G${totalRow}-H${totalRow}`, v: incSum - expSum, s: 'totalYen' }]);
+    const ledgerSheet = {
+      name: '帳簿',
+      rows,
+      cols: [12, 8, 6, 14, 22, 24, 11, 11, 7, 36, 10],
+      freeze: 3,
+      landscape: true,
+      filter: `A3:K${Math.max(3, last)}`,
+    };
+
+    // 2) 集計（印刷用の会計報告と同じ形。期間全体を数える）
+    const s = summarize(p);
+    const catNames = (type) => st.categories[type].filter((c) => s.byCat[type][c]).concat(Object.keys(s.byCat[type]).filter((c) => !st.categories[type].includes(c)));
+    const rep = [
+      [{ v: `${team}　${pLabel} 会計報告`, s: 'title' }],
+      [{ v: `期間 ${rangeText}　${madeText}${filterLabel ? '　※この表は絞り込みに関係なく期間全体です' : ''}`, s: 'muted' }],
+      [],
+      [{ v: '収入の部', s: 'head' }, { v: '金額', s: 'head' }, { v: '件数', s: 'head' }],
+      ['前期繰越金', yenCell(s.carry), ''],
+    ];
+    const incStart = rep.length + 1;
+    catNames('income').forEach((c) => rep.push([c, yenCell(s.byCat.income[c]), s.count.income[c]]));
+    const incEnd = rep.length;
+    rep.push([{ v: '収入合計', s: 'total' }, { f: `SUM(B${incStart - 1}:B${incEnd})`, v: s.carry + s.income, s: 'totalYen' }, { v: '', s: 'total' }]);
+    const incTotalRow = rep.length;
+    rep.push([]);
+    rep.push([{ v: '支出の部', s: 'head' }, { v: '金額', s: 'head' }, { v: '件数', s: 'head' }]);
+    const expStart = rep.length + 1;
+    const expNames = catNames('expense');
+    if (expNames.length) expNames.forEach((c) => rep.push([c, yenCell(s.byCat.expense[c]), s.count.expense[c]]));
+    else rep.push(['なし', yenCell(0), '']);
+    const expEnd = rep.length;
+    rep.push([{ v: '支出合計', s: 'total' }, { f: `SUM(B${expStart}:B${expEnd})`, v: s.expense, s: 'totalYen' }, { v: '', s: 'total' }]);
+    const expTotalRow = rep.length;
+    rep.push([]);
+    rep.push([{ v: '次期繰越金（収入合計 − 支出合計）', s: 'total' }, { f: `B${incTotalRow}-B${expTotalRow}`, v: s.balance, s: 'totalYen' }, { v: '', s: 'total' }]);
+    const nEx = state.entries.filter((e) => inPeriod(e, p) && e.excluded).length;
+    if (nEx) rep.push([{ v: `集計から除外した記録 ${nEx}件は含みません`, s: 'muted' }]);
+    const reportSheet = { name: '集計', rows: rep, cols: [34, 14, 8] };
+
+    // 3) 月別（期間全体、除外は含まない）
+    const byMonth = {};
+    s.list.forEach((e) => {
+      const m = e.date.slice(0, 7);
+      const o = (byMonth[m] = byMonth[m] || { inc: 0, exp: 0, n: 0 });
+      o[e.type === 'income' ? 'inc' : 'exp'] += Number(e.amount) || 0;
+      o.n++;
+    });
+    const mon = [
+      [{ v: `${team}　月別の収支（${pLabel}）`, s: 'title' }],
+      [{ v: `期間 ${rangeText}　${madeText}`, s: 'muted' }],
+      ['月', '収入', '支出', '差引', '件数'].map((v) => ({ v, s: 'head' })),
+    ];
+    const months = Object.keys(byMonth).sort();
+    months.forEach((m, i) => {
+      const row = mon.length + 1;
+      const o = byMonth[m];
+      mon.push([`${m.slice(0, 4)}年${Number(m.slice(5))}月`, yenCell(o.inc), yenCell(o.exp), { f: `B${row}-C${row}`, v: o.inc - o.exp, s: 'yen' }, o.n]);
+    });
+    const mFirst = 4;
+    const mLast = mon.length;
+    const mSum = (col, v) => ({ f: mLast >= mFirst ? `SUM(${col}${mFirst}:${col}${mLast})` : '0', v, s: 'totalYen' });
+    mon.push([{ v: '合計', s: 'total' }, mSum('B', s.income), mSum('C', s.expense), mSum('D', s.income - s.expense), { v: s.list.length, t: 'num', s: 'total' }]);
+    const monthSheet = { name: '月別', rows: mon, cols: [14, 13, 13, 13, 8], freeze: 3 };
+
+    const bytes = X.build([ledgerSheet, reportSheet, monthSheet], { title: `${team} 会計` });
+    const safe = (x) => String(x).replace(/[\\/:*?"<>|]/g, '');
+    download(`会計_${safe(team)}_${safe(p === 'all' ? '全期間' : pLabel)}_${todayStr()}.xlsx`, new Blob([bytes], { type: X.MIME }));
+    toast(`${list.length}件をExcelで書き出しました`);
   }
   async function backup() {
     toast('バックアップを作っています…');
