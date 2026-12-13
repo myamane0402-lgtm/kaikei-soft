@@ -32,12 +32,30 @@
     const n = parseInt(String(v == null ? '' : v).normalize('NFKC').replace(/[^\d-]/g, ''), 10);
     return isFinite(n) ? n : 0;
   }
-  function toast(msg) {
+  /** 下に短いお知らせを出す。opts.action を渡すとボタン（例：元に戻す）も出す */
+  function toast(msg, opts) {
+    const o = opts || {};
     const t = $('#toast');
-    t.textContent = msg;
+    t.textContent = '';
+    const span = document.createElement('span');
+    span.textContent = msg;
+    t.appendChild(span);
+    if (o.action) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'toast-btn';
+      b.textContent = o.action;
+      b.addEventListener('click', () => {
+        clearTimeout(toast.timer);
+        t.classList.remove('show', 'has-action');
+        o.onAction();
+      });
+      t.appendChild(b);
+    }
+    t.classList.toggle('has-action', !!o.action);
     t.classList.add('show');
     clearTimeout(toast.timer);
-    toast.timer = setTimeout(() => t.classList.remove('show'), 2600);
+    toast.timer = setTimeout(() => t.classList.remove('show', 'has-action'), o.ms || 2600);
   }
   function download(filename, blob) {
     const url = URL.createObjectURL(blob);
@@ -256,6 +274,8 @@
     input: { type: 'expense' },
     scan: [],
     scanBusy: false,
+    // 「選んで削除」中の画面と選んだ記録
+    select: { view: null, ids: new Set(), visible: [] },
   };
   const imageUrls = new Map();
 
@@ -287,11 +307,82 @@
       navigator.storage.persist().catch(() => {});
     }
   }
-  async function deleteEntry(id) {
-    const e = state.entries.find((x) => x.id === id);
-    if (e && e.receiptId) await DB.remove('receipts', e.receiptId);
-    await DB.remove('entries', id);
-    state.entries = state.entries.filter((x) => x.id !== id);
+  /**
+   * 記録をまとめて削除する（レシート画像も消す）。
+   * 直後に「元に戻す」ができるように、消した記録と画像をしばらく手元に残しておく。
+   */
+  const UNDO_MS = 12000;
+  async function deleteEntries(ids) {
+    const want = new Set(ids);
+    const targets = state.entries.filter((e) => want.has(e.id));
+    const removed = [];
+    let failed = 0;
+    for (const e of targets) {
+      let image = null;
+      try {
+        if (e.receiptId) {
+          const row = await DB.get('receipts', e.receiptId).catch(() => null);
+          if (row && row.blob) image = { id: e.receiptId, blob: row.blob, createdAt: row.createdAt || Date.now() };
+        }
+        await DB.remove('entries', e.id);
+        state.entries = state.entries.filter((x) => x.id !== e.id);
+        removed.push({ entry: e, image });
+        if (e.receiptId) {
+          const url = imageUrls.get(e.receiptId);
+          imageUrls.delete(e.receiptId);
+          if (url) setTimeout(() => URL.revokeObjectURL(url), UNDO_MS + 5000);
+          await DB.remove('receipts', e.receiptId).catch(() => {});
+        }
+      } catch (err) {
+        failed++;
+      }
+    }
+    return { removed, failed };
+  }
+  async function undoDelete(removed) {
+    let n = 0;
+    for (const r of removed) {
+      try {
+        if (r.image) await DB.put('receipts', r.image);
+        await DB.put('entries', r.entry);
+        if (!state.entries.some((x) => x.id === r.entry.id)) state.entries.push(r.entry);
+        n++;
+      } catch (err) {
+        /* 戻せなかったものは数えない */
+      }
+    }
+    render();
+    toast(n === removed.length ? `${n}件を元に戻しました` : `${n}件だけ元に戻せました`);
+  }
+  function describeEntry(e) {
+    return `${fmtDate(e.date)} ${e.payee || e.category} ${yen(e.amount)}`;
+  }
+  /** 確認してから削除し、「元に戻す」付きのお知らせを出す。消したら true */
+  async function confirmAndDelete(ids) {
+    const list = state.entries.filter((e) => ids.includes(e.id));
+    if (!list.length) return false;
+    const withImg = list.filter((e) => e.receiptId).length;
+    const head =
+      list.length === 1
+        ? `${describeEntry(list[0])} を削除しますか？`
+        : `${list.length}件の記録を削除しますか？\n\n${list
+            .slice(0, 5)
+            .map((e) => '・' + describeEntry(e))
+            .join('\n')}${list.length > 5 ? `\n…ほか${list.length - 5}件` : ''}`;
+    const note = withImg ? `\n\n（レシート画像${list.length > 1 ? ` ${withImg}枚` : ''}も一緒に消えます）` : '';
+    if (!confirm(head + note)) return false;
+    const { removed, failed } = await deleteEntries(list.map((e) => e.id));
+    render();
+    if (failed && !removed.length) {
+      toast('削除できませんでした。通信を確かめてください');
+      return false;
+    }
+    toast(failed ? `${removed.length}件を削除しました（${failed}件は消せませんでした）` : `${removed.length}件を削除しました`, {
+      action: '元に戻す',
+      onAction: () => undoDelete(removed),
+      ms: UNDO_MS,
+    });
+    return true;
   }
   async function saveImage(blob) {
     const id = DB.newId();
@@ -430,6 +521,7 @@
   const VIEWS = ['home', 'scan', 'ledger', 'input', 'receipts', 'settings'];
   function go(view) {
     if (!VIEWS.includes(view)) view = 'home';
+    if (state.select.view !== view) endSelect(true);
     if (location.hash !== '#' + view) history.pushState(null, '', '#' + view);
     state.view = view;
     render();
@@ -507,8 +599,8 @@
     return list
       .map((e) => {
         const isInc = e.type === 'income';
-        return `<tr class="entry-row" data-id="${esc(e.id)}" tabindex="0">
-          <td class="nowrap c-date">${fmtDate(e.date)}</td>
+        return `<tr class="entry-row${o.select && state.select.ids.has(e.id) ? ' sel' : ''}" data-id="${esc(e.id)}" tabindex="0">
+          ${o.select ? selCell(e.id) : ''}<td class="nowrap c-date">${fmtDate(e.date)}</td>
           <td class="c-cat">${chip(e.category, isInc ? 'income' : 'expense')}</td>
           <td class="desc"><div>${esc(e.payee || '')}</div>${e.memo ? `<div class="muted small">${esc(e.memo)}</div>` : ''}</td>
           <td class="num inc">${isInc ? yen(e.amount) : ''}</td>
@@ -519,9 +611,96 @@
       })
       .join('');
   }
+  // ---------- 選んで削除 ----------
+  function selecting() {
+    return state.select.view && state.select.view === state.view;
+  }
+  function selCell(id) {
+    return `<td class="c-sel"><span class="checkbox${state.select.ids.has(id) ? ' on' : ''}" aria-hidden="true"></span></td>`;
+  }
+  function startSelect() {
+    state.select = { view: state.view, ids: new Set(), visible: [] };
+    render();
+  }
+  function endSelect(quiet) {
+    state.select = { view: null, ids: new Set(), visible: [] };
+    if (!quiet) render();
+  }
+  function toggleSelect(id, el) {
+    const s = state.select.ids;
+    if (s.has(id)) s.delete(id);
+    else s.add(id);
+    if (el) {
+      el.classList.toggle('sel', s.has(id));
+      const box = $('.checkbox', el);
+      if (box) box.classList.toggle('on', s.has(id));
+      el.setAttribute('aria-pressed', s.has(id) ? 'true' : 'false');
+    }
+    updateSelectBar();
+  }
+  /** 一覧の上に出す「選んで削除」のボタン、または選んでいる最中の操作バー */
+  function selectBarHtml(visibleIds) {
+    if (!selecting()) {
+      return visibleIds.length ? `<button class="btn" data-sel="start">🗑 選んで削除</button>` : '';
+    }
+    state.select.visible = visibleIds;
+    return '';
+  }
+  function selectPanelHtml() {
+    if (!selecting()) return '';
+    return `<div class="select-bar" role="region" aria-label="選んで削除">
+      <span class="sel-count"></span>
+      <button class="btn small" data-sel="all"></button>
+      <span class="spacer"></span>
+      <button class="btn small" data-sel="cancel">やめる</button>
+      <button class="btn small danger" data-sel="delete">🗑 削除</button>
+    </div>`;
+  }
+  function updateSelectBar() {
+    const bar = $('.select-bar');
+    if (!bar) return;
+    const s = state.select;
+    // 絞り込みで見えなくなったものは数えない
+    const vis = new Set(s.visible);
+    Array.from(s.ids).forEach((id) => vis.has(id) || s.ids.delete(id));
+    const n = s.ids.size;
+    $('.sel-count', bar).textContent = n ? `${n}件を選んでいます` : '消したい記録を押して選んでください';
+    const all = $('[data-sel=all]', bar);
+    const allOn = s.visible.length > 0 && n === s.visible.length;
+    all.textContent = allOn ? '選ぶのをやめる' : `表示中の${s.visible.length}件をすべて選ぶ`;
+    all.dataset.on = allOn ? '1' : '';
+    $('[data-sel=delete]', bar).disabled = !n;
+    $('[data-sel=delete]', bar).textContent = n ? `🗑 ${n}件を削除` : '🗑 削除';
+  }
+  function bindSelect(root) {
+    const start = $('[data-sel=start]', root);
+    if (start) start.addEventListener('click', startSelect);
+    const bar = $('.select-bar', root);
+    if (!bar) return;
+    $('[data-sel=cancel]', bar).addEventListener('click', () => endSelect());
+    $('[data-sel=all]', bar).addEventListener('click', (ev) => {
+      const s = state.select;
+      s.ids = ev.currentTarget.dataset.on ? new Set() : new Set(s.visible);
+      $$('[data-id]', root).forEach((el) => {
+        const on = s.ids.has(el.dataset.id);
+        el.classList.toggle('sel', on);
+        const box = $('.checkbox', el);
+        if (box) box.classList.toggle('on', on);
+      });
+      updateSelectBar();
+    });
+    $('[data-sel=delete]', bar).addEventListener('click', async () => {
+      const ids = Array.from(state.select.ids);
+      if (!ids.length) return;
+      // render() の中で選択が消えないよう、確認のあいだは選んだままにする
+      if (await confirmAndDelete(ids)) endSelect();
+    });
+    updateSelectBar();
+  }
+
   function bindEntryRows(root) {
     $$('.entry-row', root).forEach((row) => {
-      const open = () => openEditor(row.dataset.id);
+      const open = () => (selecting() ? toggleSelect(row.dataset.id, row) : openEditor(row.dataset.id));
       row.addEventListener('click', open);
       row.addEventListener('keydown', (ev) => (ev.key === 'Enter' ? open() : null));
     });
@@ -613,15 +792,17 @@
     const f = state.ledger;
     const cats = Array.from(new Set([...state.settings.categories.expense, ...state.settings.categories.income]));
     const list = ledgerList();
+    const sel = selecting();
+    const selTop = selectBarHtml(list.map((e) => e.id));
     const inc = list.filter((e) => e.type === 'income').reduce((a, e) => a + (Number(e.amount) || 0), 0);
     const exp = list.filter((e) => e.type !== 'income').reduce((a, e) => a + (Number(e.amount) || 0), 0);
     let body = '';
     if (!list.length) {
       body = `<div class="empty">この条件の記録はありません。</div>`;
     } else if (!f.group) {
-      body = `<div class="table-wrap"><table class="ledger"><thead><tr><th>日付</th><th>ジャンル</th><th>内容</th><th class="num">収入</th><th class="num">支出</th><th class="num">残高</th><th></th></tr></thead>
-        <tbody>${entryRows(sorted(list, f.order), { balance: true })}</tbody>
-        <tfoot><tr><td colspan="3">合計（${list.length}件）</td><td class="num inc">${yen(inc)}</td><td class="num exp">${yen(exp)}</td><td colspan="2"></td></tr></tfoot></table></div>`;
+      body = `<div class="table-wrap"><table class="ledger"><thead><tr>${sel ? '<th class="c-sel"></th>' : ''}<th>日付</th><th>ジャンル</th><th>内容</th><th class="num">収入</th><th class="num">支出</th><th class="num">残高</th><th></th></tr></thead>
+        <tbody>${entryRows(sorted(list, f.order), { balance: true, select: sel })}</tbody>
+        <tfoot><tr><td colspan="${sel ? 4 : 3}">合計（${list.length}件）</td><td class="num inc">${yen(inc)}</td><td class="num exp">${yen(exp)}</td><td colspan="2"></td></tr></tfoot></table></div>`;
     } else {
       ['income', 'expense'].forEach((type) => {
         const ofType = list.filter((e) => (type === 'income' ? e.type === 'income' : e.type !== 'income'));
@@ -642,7 +823,7 @@
           body += `<details class="group" open><summary>${chip(name, type)}<span class="muted">${g.length}件</span><span class="group-sum">${yen(sum)}</span></summary>
             <div class="table-wrap"><table class="ledger compact"><tbody>${g
               .map(
-                (e) => `<tr class="entry-row" data-id="${esc(e.id)}" tabindex="0"><td class="nowrap c-date">${fmtDate(e.date)}</td>
+                (e) => `<tr class="entry-row${sel && state.select.ids.has(e.id) ? ' sel' : ''}" data-id="${esc(e.id)}" tabindex="0">${sel ? selCell(e.id) : ''}<td class="nowrap c-date">${fmtDate(e.date)}</td>
                 <td class="desc"><div>${esc(e.payee || '')}</div>${e.memo ? `<div class="muted small">${esc(e.memo)}</div>` : ''}</td>
                 <td class="num c-amt">${yen(e.amount)}</td><td class="center c-rc">${e.receiptId ? '📎' : ''}</td></tr>`
               )
@@ -665,9 +846,13 @@
         </div>
         <select id="lg-order" aria-label="並び順"><option value="asc">古い順</option><option value="desc">新しい順</option></select>
         <span class="spacer"></span>
+        ${selTop}
         <button class="btn" id="lg-csv">📄 CSV（Excel）で書き出す</button>
       </div>
-      <div class="summary-line">${list.length}件　収入 <b class="inc">${yen(inc)}</b>　支出 <b class="exp">${yen(exp)}</b>　差引 <b>${yen(inc - exp)}</b></div>
+      <div class="summary-line">${list.length}件　収入 <b class="inc">${yen(inc)}</b>　支出 <b class="exp">${yen(exp)}</b>　差引 <b>${yen(inc - exp)}</b>${
+        list.length && !sel ? '<span class="muted small hint-inline">記録を押すと編集・削除できます</span>' : ''
+      }</div>
+      ${selectPanelHtml()}
       ${body}`;
     bindPeriodSelect('ledger-period');
     $('#lg-type').value = f.type;
@@ -690,6 +875,7 @@
     $$('[data-group]', el).forEach((b) => b.addEventListener('click', () => ((f.group = b.dataset.group === '1'), renderLedger())));
     $('#lg-csv').addEventListener('click', () => exportCsv(sorted(list, 'asc')));
     bindEntryRows(el);
+    bindSelect(el);
   }
 
   // ---------- 品目の編集（読み取り画面と編集画面で共通） ----------
@@ -1161,20 +1347,28 @@
     const el = $('#view-receipts');
     const withImg = sorted(state.entries.filter((e) => e.receiptId && inPeriod(e)), 'desc');
     const without = state.entries.filter((e) => !e.receiptId && e.type !== 'income' && inPeriod(e));
+    const sel = selecting();
+    const selTop = selectBarHtml(withImg.map((e) => e.id));
     el.innerHTML = `
       <h2>レシート保管</h2>
       <div class="toolbar"><label>期間 ${periodSelectHtml('rc-period')}</label><span class="spacer"></span>
-        <span class="muted">${withImg.length}枚${without.length ? `／レシートのない支出 ${without.length}件` : ''}</span></div>
-      ${withImg.length ? '' : '<div class="empty">この期間のレシート画像はありません。</div>'}
-      <div class="gallery">${withImg
+        <span class="muted">${withImg.length}枚${without.length ? `／レシートのない支出 ${without.length}件` : ''}</span>${selTop}</div>
+      ${withImg.length ? (sel ? '' : '<p class="muted small">レシートを押すと編集・削除できます。まとめて消すときは「選んで削除」を押してください。</p>') : '<div class="empty">この期間のレシート画像はありません。</div>'}
+      ${selectPanelHtml()}
+      <div class="gallery${sel ? ' selecting' : ''}">${withImg
         .map(
-          (e) => `<button class="rc-card" data-id="${esc(e.id)}"><div class="rc-thumb" data-rid="${esc(e.receiptId)}"></div>
+          (e) => `<button class="rc-card${sel && state.select.ids.has(e.id) ? ' sel' : ''}" data-id="${esc(e.id)}"${sel ? ` aria-pressed="${state.select.ids.has(e.id)}"` : ''}>${
+            sel ? `<span class="checkbox${state.select.ids.has(e.id) ? ' on' : ''}" aria-hidden="true"></span>` : ''
+          }<div class="rc-thumb" data-rid="${esc(e.receiptId)}"></div>
           <div class="rc-info"><div class="rc-top"><span>${fmtDate(e.date)}</span><b>${yen(e.amount)}</b></div>
           <div class="rc-payee">${esc(e.payee || '（お店名なし）')}</div>${chip(e.category, e.type === 'income' ? 'income' : 'expense')}</div></button>`
         )
         .join('')}</div>`;
     bindPeriodSelect('rc-period');
-    $$('.rc-card', el).forEach((c) => c.addEventListener('click', () => openEditor(c.dataset.id)));
+    $$('.rc-card', el).forEach((c) =>
+      c.addEventListener('click', () => (selecting() ? toggleSelect(c.dataset.id, c) : openEditor(c.dataset.id)))
+    );
+    bindSelect(el);
     for (const t of $$('.rc-thumb', el)) {
       const url = await imageUrl(t.dataset.rid);
       if (url) t.style.backgroundImage = `url("${url}")`;
@@ -1202,7 +1396,7 @@
     const url = await imageUrl(e.receiptId);
     const body = $('#modal-body');
     body.innerHTML = `
-      <div class="modal-head"><h2>記録の編集</h2><button class="icon-btn" data-act="close" aria-label="閉じる">✕</button></div>
+      <div class="modal-head"><h2>記録の編集</h2><span class="spacer"></span><button class="btn small danger" data-act="delete">🗑 削除</button><button class="icon-btn" data-act="close" aria-label="閉じる">✕</button></div>
       <div class="editor">
         <div class="ed-img">${url ? `<img src="${url}" alt="レシートの画像" data-act="zoom">` : '<div class="img-placeholder">画像なし</div>'}
           <label class="btn small file-btn">${url ? '画像を差し替える' : '画像を付ける'}<input type="file" accept="image/*" data-act="img" hidden></label>
@@ -1287,13 +1481,11 @@
       toast('保存しました');
       render();
     });
-    $('[data-act=delete]', body).addEventListener('click', async () => {
-      if (!confirm(`${fmtDate(e.date)} ${e.payee || e.category} ${yen(e.amount)} を削除しますか？\n（レシート画像も一緒に消えます）`)) return;
-      await deleteEntry(e.id);
-      closeModal();
-      toast('削除しました');
-      render();
-    });
+    $$('[data-act=delete]', body).forEach((b) =>
+      b.addEventListener('click', async () => {
+        if (await confirmAndDelete([e.id])) closeModal();
+      })
+    );
     if (!modal().open) modal().showModal();
   }
 
