@@ -122,3 +122,29 @@ test('お店の名前の前後についた記号を取る', () => {
   assert.equal(P.findStore(['| スポーツショップ ミナト', '2026年11月23日']), 'スポーツショップ ミナト');
   assert.equal(P.findStore(['_ みなと市スポーツセンター']), 'みなと市スポーツセンター');
 });
+
+test('時刻を読み取る（日付の行を優先し、営業時間や電話番号は使わない）', () => {
+  assert.equal(P.parseReceipt(SPORTS).time, '14:32');
+  assert.equal(P.parseReceipt(CONV).time, '09:15');
+  assert.equal(P.findTime(['ご利用日DATE 2026/12/11 17:42:43']), '17:42');
+  assert.equal(P.findTime(['営業時間 10:00〜21:00', '2026年1月2日 8時05分']), '08:05');
+  assert.equal(P.findTime(['TEL 03-1234-5678', '合計 ¥1,200']), null);
+  assert.equal(P.findTime(['営業時間 10:00-21:00']), null);
+  assert.equal(P.findTime(['2026/1/2 25:61']), null);
+});
+
+const M = require('../js/models.js');
+test('モデルの料金の目安（公式料金ページの値と、確かめた日付）', () => {
+  assert.match(M.PRICES_AS_OF, /^\d{4}-\d{2}-\d{2}$/);
+  const ids = M.MODELS.map((m) => m.id);
+  assert.deepEqual(ids, ['gpt-6-luna', 'gpt-6.1-terra', 'gpt-6.2-sol', 'gpt-6.3-astra']);
+  const terra = M.find('gpt-6.1-terra');
+  assert.equal(terra.input, 1);
+  assert.equal(terra.output, 5);
+  // 入力 3,600・出力 1,500 トークン → $0.0036 + $0.0075
+  assert.ok(Math.abs(M.perReceiptUsd('gpt-6.1-terra') - 0.0111) < 1e-9);
+  assert.ok(M.perReceiptUsd('gpt-6-luna') < M.perReceiptUsd('gpt-6.1-terra'));
+  assert.equal(M.costUsd('no-such', 1, 1), null);
+  assert.equal(M.fmtUsd(0.0111), '$0.011');
+  assert.equal(M.fmtYen(0.0111), '約1.7円');
+});

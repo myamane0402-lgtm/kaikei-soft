@@ -437,3 +437,39 @@ main:has(.select-bar) { padding-bottom: 140px; }
 .toast.has-action { pointer-events: auto; display: flex; align-items: center; gap: 14px; white-space: nowrap; }
 .toast-btn { border: 0; background: none; color: #8fd0ff; font: inherit; font-weight: 700; cursor: pointer; padding: 4px 6px; white-space: nowrap; }
 body:has(.select-bar) .toast { bottom: calc(130px + env(safe-area-inset-bottom, 0px)); }
+
+/* ---------- 時刻・重複・集計から除外 ---------- */
+.dt { display: flex; gap: 6px; }
+.dt input[type='date'] { flex: 1 1 auto; min-width: 0; }
+.dt input[type='time'] { flex: 0 0 7.2em; min-width: 0; }
+.c-time { color: var(--muted, #6b7280); font-size: 0.85em; margin-left: 4px; }
+.badge { display: inline-block; font-size: 0.72rem; line-height: 1.5; padding: 0 6px; border-radius: 999px; border: 1px solid #d5d9e0; background: #f4f6f9; color: #4b5563; margin-left: 6px; vertical-align: 1px; white-space: nowrap; font-weight: 500; }
+.badge.dup { background: #fff4d6; border-color: #f0c75e; color: #8a5a00; }
+.badge.excl { background: #eef0f3; border-color: #c9ced6; color: #555; }
+.badge.keep { background: #e7f6ef; border-color: #9fd9bd; color: #17704d; }
+tr.excluded td.num, tr.excluded .c-amt, .struck { text-decoration: line-through; color: #9aa1ab; }
+tr.excluded td { background: #fafafa; }
+.notice.warn { background: #fff8e6; border-color: #f0c75e; }
+.notice .btn-row { margin: 6px 0 2px; }
+.dup-notice { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.dup-group { padding: 8px 10px; margin: 10px 0; }
+.dup-group .btn-row { margin-top: 6px; }
+.excl-check { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 10px 0 4px; }
+
+/* ---------- モデルと料金 ---------- */
+.model-table { margin: 10px 0; }
+.model-table summary { cursor: pointer; font-weight: 600; }
+.model-table tr.now td { background: #eef6ff; }
+.now-badge { display: inline-block; font-size: 0.72rem; padding: 0 6px; border-radius: 999px; background: #2563eb; color: #fff; margin-left: 6px; }
+.model-pick { border: 1px solid #e2e5ea; border-radius: 10px; padding: 8px 10px; margin: 0; }
+.model-pick legend { font-weight: 600; padding: 0 4px; font-size: 0.9rem; }
+.model-opt { display: flex !important; flex-direction: row !important; align-items: flex-start; gap: 8px; padding: 6px 2px; border-bottom: 1px dashed #eceef2; font-weight: 400 !important; color: inherit !important; }
+.model-opt:last-child { border-bottom: 0; }
+.model-opt input[type='radio'] { margin-top: 4px; flex: 0 0 auto; }
+.model-opt input[type='text'] { margin-top: 4px; width: 100%; }
+.model-opt > span { flex: 1 1 auto; min-width: 0; }
+.now-badge[hidden] { display: none; }
+.model-grid { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
+.model-grid th { text-align: left; font-size: 0.8rem; color: var(--muted); font-weight: 600; padding: 4px 6px; border-bottom: 1px solid var(--line); }
+.model-grid th.num, .model-grid td.num { text-align: right; }
+.model-grid td { padding: 8px 6px; border-bottom: 1px solid var(--line); vertical-align: top; }

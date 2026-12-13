@@ -249,10 +249,11 @@ async function readJson(req, limit) {
 const RECEIPT_SCHEMA = {
   type: 'object',
   additionalProperties: false,
-  required: ['is_receipt', 'date', 'store', 'total', 'category', 'items', 'text'],
+  required: ['is_receipt', 'date', 'time', 'store', 'total', 'category', 'items', 'text'],
   properties: {
     is_receipt: { type: 'boolean', description: 'レシート・領収書の画像なら true' },
     date: { type: 'string', description: '日付 YYYY-MM-DD。読めなければ空文字' },
+    time: { type: 'string', description: '時刻 HH:MM（24時間）。書かれていなければ空文字' },
     store: { type: 'string', description: 'お店・支払先の名前。読めなければ空文字' },
     total: { type: 'integer', description: '支払った合計金額（税込・円）。読めなければ 0' },
     category: { type: 'string', description: 'ジャンル。候補の中から1つ' },
@@ -287,6 +288,7 @@ async function analyzeReceipt(body) {
     'これは日本のスポーツクラブチームの会計係が撮った、レシートまたは領収書の写真です。',
     '書かれている内容を読み取り、指定の形式で返してください。',
     '- date: 購入日を YYYY-MM-DD で。和暦（令和など）は西暦に直す。年が書かれていなければ、今日（' + today + '）以前で最も近い日付にする。読めなければ空文字。',
+    '- time: 購入した時刻を HH:MM（24時間、例 17:42）で。秒は入れない。レシートに時刻が書かれていなければ空文字（営業時間などは使わない）。',
     '- store: お店や支払先の名前（支店名を含めてよい）。電話番号や住所は入れない。',
     '- total: 実際に支払った合計金額（税込）。「お預り」「お釣り」「小計」「消費税」ではなく「合計」の金額。円の整数。',
     '- items: 品目名と金額。小計・税・合計・お預り・お釣りの行は入れない。',
@@ -346,14 +348,19 @@ async function analyzeReceipt(body) {
     throw Object.assign(new Error(`AIでの読み取りに失敗しました（${res.status}）。${hint}${why}`), { status: 502 });
   }
   let out;
+  let usage = null;
   try {
     const msg = JSON.parse(raw).choices[0].message;
     if (msg.refusal) throw new Error('refusal');
     out = JSON.parse(msg.content);
+    const u = JSON.parse(raw).usage || {};
+    usage = { input: Math.max(0, Number(u.prompt_tokens) || 0), output: Math.max(0, Number(u.completion_tokens) || 0) };
   } catch (e) {
     throw Object.assign(new Error('AIの返事を読み取れませんでした'), { status: 502 });
   }
   const date = /^\d{4}-\d{2}-\d{2}$/.test(String(out.date || '')) ? out.date : '';
+  const tm = String(out.time || '').match(/^(\d{1,2}):(\d{2})/);
+  const time = tm && +tm[1] < 24 && +tm[2] < 60 ? `${tm[1].padStart(2, '0')}:${tm[2]}` : '';
   const items = Array.isArray(out.items)
     ? out.items
         .slice(0, 100)
@@ -363,12 +370,14 @@ async function analyzeReceipt(body) {
   return {
     isReceipt: out.is_receipt !== false,
     date,
+    time,
     store: String(out.store || '').slice(0, 200),
     total: Math.max(0, Math.round(Number(out.total) || 0)),
     category: categories.includes(out.category) ? out.category : '',
     items,
     text: String(out.text || '').slice(0, 20000),
     model: currentModel(),
+    usage,
   };
 }
 
@@ -377,7 +386,7 @@ async function analyzeAndRecord(body) {
   const t0 = Date.now();
   try {
     const out = await analyzeReceipt(body);
-    lastAnalyze = { at: new Date().toISOString(), ok: true, ms: Date.now() - t0, model: currentModel(), message: '読み取れました' };
+    lastAnalyze = { at: new Date().toISOString(), ok: true, ms: Date.now() - t0, model: currentModel(), message: '読み取れました', usage: out.usage || null };
     return out;
   } catch (e) {
     if (e.status === 400) throw e; // 送られた画像の形がおかしいだけ（OpenAI には聞いていない）

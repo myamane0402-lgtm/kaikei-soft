@@ -33,9 +33,9 @@ const mock = http.createServer((req, res) => {
       res.writeHead(400, { 'content-type': 'application/json' });
       return res.end(JSON.stringify({ error: { message: "Unsupported parameter: 'foo' is not supported with this model." } }));
     }
-    const out = { is_receipt: true, date: '2026-05-03', store: 'テスト商店', total: 1500, category: 'ありえない分類', items: [{ name: 'ボール', price: 1500 }], text: '合計 1500' };
+    const out = { is_receipt: true, date: '2026-05-03', time: '7:05', store: 'テスト商店', total: 1500, category: 'ありえない分類', items: [{ name: 'ボール', price: 1500 }], text: '合計 1500' };
     res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify(out) } }] }));
+    res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify(out) } }], usage: { prompt_tokens: 3456, completion_tokens: 789 } }));
   });
 });
 
@@ -120,6 +120,13 @@ test('AIでの読み取り：キーはサーバーから送り、ジャンルは
   // 既定のモデルで、考える量を low にして速く返してもらう
   assert.equal(lastAI.body.model, 'gpt-6.1-terra');
   assert.equal(lastAI.body.reasoning_effort, 'low');
+  // 時刻も読み取り、HH:MM に整える。スキーマでも時刻を求める
+  assert.equal(j.time, '07:05');
+  assert.ok(lastAI.body.response_format.json_schema.schema.required.includes('time'));
+  // 使ったトークン数を返し、設定画面の「前回の読み取り」にも出す
+  assert.deepEqual(j.usage, { input: 3456, output: 789 });
+  const st = await (await fetch(base + '/api/ai/status')).json();
+  assert.deepEqual(st.last.usage, { input: 3456, output: 789 });
 });
 
 test('提供が終わったモデル（gpt-5-mini）が設定されていても、後継のモデルで読み取る', async () => {
