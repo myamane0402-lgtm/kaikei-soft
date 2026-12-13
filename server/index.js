@@ -14,7 +14,7 @@
  * レシートの読み取りに OpenAI（GPT）を使う場合は、APIキーを data/.env に書きます
  * （deploy/set-openai-key.sh を使うと、キーを画面に出さずに書き込めます）。
  *   OPENAI_API_KEY=sk-...
- *   OPENAI_MODEL=gpt-5-mini        （省略可）
+ *   OPENAI_MODEL=gpt-6.1-terra     （省略可）
  * アプリの「設定」画面からも、管理パスワードを入れて設定・確認できます。
  * キーはこのサーバーの中だけで使い、スマホやパソコンには送りません。ログにも出しません。
  */
@@ -60,8 +60,33 @@ const KEY_FROM_ENV = !!process.env.OPENAI_API_KEY; // systemd などで直接渡
 loadEnv();
 
 const OPENAI_BASE = (process.env.OPENAI_BASE_URL || 'https://api.openai.com/v1').replace(/\/+$/, '');
-const DEFAULT_MODEL = 'gpt-5-mini';
-const currentModel = () => process.env.OPENAI_MODEL || DEFAULT_MODEL;
+const DEFAULT_MODEL = 'gpt-6.1-terra';
+// OpenAI が提供を終えた（終える）モデルと、OpenAI が勧める後継のモデル
+// 出典：https://developers.openai.com/api/docs/deprecations
+const RETIRED_MODELS = {
+  'gpt-5': { date: '2026-12-11', next: 'gpt-6.2-sol' },
+  'gpt-5-mini': { date: '2026-12-11', next: 'gpt-6.1-terra' },
+  'gpt-5-nano': { date: '2026-12-11', next: 'gpt-6-luna' },
+  'gpt-5-pro': { date: '2026-12-11', next: 'gpt-6.2-sol' },
+  o3: { date: '2026-12-11', next: 'gpt-6.2-sol' },
+  'o3-pro': { date: '2026-12-11', next: 'gpt-6.2-sol' },
+  'gpt-4.1-mini': { date: '2027-01-14', next: 'gpt-6-luna' },
+  'gpt-4o-mini': { date: '2027-01-14', next: 'gpt-6-luna' },
+};
+/** 提供が終わったモデルなら { model, date, next } を返す（日付つきの版も同じ扱い） */
+function retiredModel(model, now) {
+  const base = String(model || '').replace(/-\d{4}-\d{2}-\d{2}$/, '');
+  const r = Object.prototype.hasOwnProperty.call(RETIRED_MODELS, base) ? RETIRED_MODELS[base] : null;
+  if (!r || (now || Date.now()) < Date.parse(r.date + 'T00:00:00Z')) return null;
+  return { model, date: r.date, next: r.next };
+}
+const savedModel = () => process.env.OPENAI_MODEL || DEFAULT_MODEL;
+/** 実際に使うモデル。設定のモデルが提供終了なら、後継のモデルを使う */
+const currentModel = () => {
+  const r = retiredModel(savedModel());
+  return r ? r.next : savedModel();
+};
+const retiredNote = (r) => `「${r.model}」は OpenAI が ${r.date.replace(/-/g, '/')} に提供を終えたモデルです（後継は「${r.next}」）。`;
 const AI_TIMEOUT_MS = Number(process.env.OPENAI_TIMEOUT_MS) || 150000;
 // 直近のAI読み取りの結果（設定画面で原因を確かめるため。キーや画像は持たない）
 let lastAnalyze = null;
@@ -224,10 +249,11 @@ async function readJson(req, limit) {
 const RECEIPT_SCHEMA = {
   type: 'object',
   additionalProperties: false,
-  required: ['is_receipt', 'date', 'store', 'total', 'category', 'items', 'text'],
+  required: ['is_receipt', 'date', 'time', 'store', 'total', 'category', 'items', 'text'],
   properties: {
     is_receipt: { type: 'boolean', description: 'レシート・領収書の画像なら true' },
     date: { type: 'string', description: '日付 YYYY-MM-DD。読めなければ空文字' },
+    time: { type: 'string', description: '時刻 HH:MM（24時間）。書かれていなければ空文字' },
     store: { type: 'string', description: 'お店・支払先の名前。読めなければ空文字' },
     total: { type: 'integer', description: '支払った合計金額（税込・円）。読めなければ 0' },
     category: { type: 'string', description: 'ジャンル。候補の中から1つ' },
@@ -262,6 +288,7 @@ async function analyzeReceipt(body) {
     'これは日本のスポーツクラブチームの会計係が撮った、レシートまたは領収書の写真です。',
     '書かれている内容を読み取り、指定の形式で返してください。',
     '- date: 購入日を YYYY-MM-DD で。和暦（令和など）は西暦に直す。年が書かれていなければ、今日（' + today + '）以前で最も近い日付にする。読めなければ空文字。',
+    '- time: 購入した時刻を HH:MM（24時間、例 17:42）で。秒は入れない。レシートに時刻が書かれていなければ空文字（営業時間などは使わない）。',
     '- store: お店や支払先の名前（支店名を含めてよい）。電話番号や住所は入れない。',
     '- total: 実際に支払った合計金額（税込）。「お預り」「お釣り」「小計」「消費税」ではなく「合計」の金額。円の整数。',
     '- items: 品目名と金額。小計・税・合計・お預り・お釣りの行は入れない。',
@@ -283,8 +310,8 @@ async function analyzeReceipt(body) {
     ],
     response_format: { type: 'json_schema', json_schema: { name: 'receipt', strict: true, schema: RECEIPT_SCHEMA } },
   };
-  // GPT-5 系は考える量を「low」にして速く返してもらう（読み取りには十分。環境変数で変えられる）
-  const effort = process.env.OPENAI_REASONING_EFFORT || (/^(gpt-5|o\d)/.test(payload.model) ? 'low' : '');
+  // 考えるモデル（GPT-5/6 系・o 系）は考える量を「low」にして速く返してもらう（読み取りには十分。環境変数で変えられる）
+  const effort = process.env.OPENAI_REASONING_EFFORT || (/^(gpt-[56]|o\d)/.test(payload.model) ? 'low' : '');
   if (effort && effort !== 'none') payload.reasoning_effort = effort;
 
   const ctl = new AbortController();
@@ -313,22 +340,27 @@ async function analyzeReceipt(body) {
     const hint =
       res.status === 401 ? 'APIキーが正しくないようです。'
         : res.status === 429 ? '利用上限か残高不足の可能性があります。'
-          : res.status === 404 ? `モデル「${currentModel()}」を使えないようです。`
+          : res.status === 404 ? `モデル「${payload.model}」を使えないようです（設定画面でモデルを変えられます）。`
             : '';
-    console.error(`[AI] OpenAI ${res.status}: ${redact(detail).slice(0, 300)}`);
+    console.error(`[AI] OpenAI ${res.status} (${payload.model}): ${redact(detail).slice(0, 300)}`);
     // 原因が分かるように、OpenAI の説明も短く添える（キーらしい文字は伏せる）
-    const why = !hint && detail ? `OpenAI の説明：${redact(detail).replace(/\s+/g, ' ').slice(0, 160)}` : '';
+    const why = detail ? `OpenAI の説明：${redact(detail).replace(/\s+/g, ' ').slice(0, 160)}` : '';
     throw Object.assign(new Error(`AIでの読み取りに失敗しました（${res.status}）。${hint}${why}`), { status: 502 });
   }
   let out;
+  let usage = null;
   try {
     const msg = JSON.parse(raw).choices[0].message;
     if (msg.refusal) throw new Error('refusal');
     out = JSON.parse(msg.content);
+    const u = JSON.parse(raw).usage || {};
+    usage = { input: Math.max(0, Number(u.prompt_tokens) || 0), output: Math.max(0, Number(u.completion_tokens) || 0) };
   } catch (e) {
     throw Object.assign(new Error('AIの返事を読み取れませんでした'), { status: 502 });
   }
   const date = /^\d{4}-\d{2}-\d{2}$/.test(String(out.date || '')) ? out.date : '';
+  const tm = String(out.time || '').match(/^(\d{1,2}):(\d{2})/);
+  const time = tm && +tm[1] < 24 && +tm[2] < 60 ? `${tm[1].padStart(2, '0')}:${tm[2]}` : '';
   const items = Array.isArray(out.items)
     ? out.items
         .slice(0, 100)
@@ -338,12 +370,14 @@ async function analyzeReceipt(body) {
   return {
     isReceipt: out.is_receipt !== false,
     date,
+    time,
     store: String(out.store || '').slice(0, 200),
     total: Math.max(0, Math.round(Number(out.total) || 0)),
     category: categories.includes(out.category) ? out.category : '',
     items,
     text: String(out.text || '').slice(0, 20000),
     model: currentModel(),
+    usage,
   };
 }
 
@@ -352,7 +386,7 @@ async function analyzeAndRecord(body) {
   const t0 = Date.now();
   try {
     const out = await analyzeReceipt(body);
-    lastAnalyze = { at: new Date().toISOString(), ok: true, ms: Date.now() - t0, model: currentModel(), message: '読み取れました' };
+    lastAnalyze = { at: new Date().toISOString(), ok: true, ms: Date.now() - t0, model: currentModel(), message: '読み取れました', usage: out.usage || null };
     return out;
   } catch (e) {
     if (e.status === 400) throw e; // 送られた画像の形がおかしいだけ（OpenAI には聞いていない）
@@ -419,6 +453,8 @@ function aiStatus() {
     configured: !!key,
     keyHint: key ? key.slice(-4) : '',
     model: currentModel(),
+    savedModel: savedModel(),
+    retired: retiredModel(savedModel()),
     defaultModel: DEFAULT_MODEL,
     fromEnv: KEY_FROM_ENV,
     disabled: process.env.AI_DISABLED === '1',
@@ -450,7 +486,7 @@ async function testOpenAI(key, model) {
   const msg = {
     401: 'APIキーが正しくありません。',
     403: 'このキーでは使えません（権限や地域の制限）。',
-    404: `モデル「${model}」を使えません。モデル名を確かめてください。`,
+    404: retiredModel(model) ? `${retiredNote(retiredModel(model))}モデル名を「${retiredModel(model).next}」などに変えてください。` : `モデル「${model}」を使えません。モデル名を確かめてください。`,
     429: '利用上限か残高不足のようです。OpenAI の請求設定を確かめてください。',
   }[res.status];
   return { ok: false, code: 'http' + res.status, message: msg || `OpenAI からエラーが返りました（${res.status}）。` };
@@ -719,6 +755,7 @@ if (require.main === module) {
     console.log(`アプリの場所: ${APP_ROOT}`);
     console.log(`データの保存先: ${DATA_DIR}`);
     console.log(aiEnabled() ? `レシートの読み取り: AI（OpenAI ${currentModel()}）` : 'レシートの読み取り: 端末の中（AIのキーは未設定）');
+    if (aiEnabled() && retiredModel(savedModel())) console.log(`  ${retiredNote(retiredModel(savedModel()))}代わりに「${currentModel()}」を使います。`);
     for (const ip of addresses()) console.log(`  http://${ip}:${PORT}`);
     console.log(`  http://localhost:${PORT}`);
   });

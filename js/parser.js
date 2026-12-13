@@ -114,6 +114,32 @@
     return null;
   }
 
+  /** 時刻（HH:MM）を探す。日付と同じ行を優先し、営業時間のような範囲は使わない */
+  function findTime(lines) {
+    const DATE_RE = /(20\d{2}|\d{2}|[令今合信冷]\s*和\s*(元|\d{1,2})|R\s*(元|\d{1,2}))\s*[年\/.\-]\s*\d{1,2}\s*[月\/.\-]\s*\d{1,2}|\d{1,2}\s*月\s*\d{1,2}\s*日/;
+    const SKIP = /営業|受付時間|時間帯|[〜~～]|\d{1,2}[:：]\d{2}\s*[-ー−]\s*\d{1,2}[:：]\d{2}|有効期限|期限/;
+    const pick = (line) => {
+      if (SKIP.test(line)) return null;
+      let m = line.match(/(?<![\d:])(\d{1,2})\s*[:：]\s*(\d{2})(?:\s*[:：]\s*\d{2})?(?![\d:])/);
+      if (!m) m = line.match(/(?<!\d)(\d{1,2})\s*時\s*(\d{1,2})\s*分/);
+      if (!m) return null;
+      const h = +m[1];
+      const mi = +m[2];
+      if (h > 23 || mi > 59) return null;
+      return `${String(h).padStart(2, '0')}:${String(mi).padStart(2, '0')}`;
+    };
+    for (const line of lines) {
+      if (!DATE_RE.test(line)) continue;
+      const t = pick(line);
+      if (t) return t;
+    }
+    for (const line of lines) {
+      const t = pick(line);
+      if (t) return t;
+    }
+    return null;
+  }
+
   /** 合計金額を探す */
   function findTotal(lines) {
     let best = null;
@@ -207,6 +233,7 @@
     const total = findTotal(lines);
     return {
       date: findDate(lines, today),
+      time: findTime(lines),
       store: findStore(lines),
       total,
       items: findItems(lines, total),
@@ -214,5 +241,5 @@
     };
   }
 
-  return { parseReceipt, normalize, toLines, findAmounts, findDate, findTotal, findStore, findItems };
+  return { parseReceipt, normalize, toLines, findAmounts, findDate, findTime, findTotal, findStore, findItems };
 });

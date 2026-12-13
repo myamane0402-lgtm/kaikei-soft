@@ -19,18 +19,23 @@ const mock = http.createServer((req, res) => {
       // 接続確認：sk-bad… は 401、models/no-such は 404
       modelChecks.push(req.headers.authorization);
       const bad = /sk-bad/.test(req.headers.authorization || '');
-      const missing = req.url.endsWith('/no-such');
+      const missing = /\/(no-such|gpt-5-mini)$/.test(req.url);
       res.writeHead(bad ? 401 : missing ? 404 : 200, { 'content-type': 'application/json' });
       return res.end(JSON.stringify(bad ? { error: { message: 'Incorrect API key provided: ' + req.headers.authorization.slice(7) } } : { id: 'x' }));
     }
     lastAI = { auth: req.headers.authorization, body: JSON.parse(body) };
+    // 提供が終わったモデル・無いモデルは 404（OpenAI と同じ）
+    if (['gpt-5-mini', 'no-such'].includes(lastAI.body.model)) {
+      res.writeHead(404, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({ error: { message: `The model \`${lastAI.body.model}\` does not exist or you do not have access to it.` } }));
+    }
     if (fail400) {
       res.writeHead(400, { 'content-type': 'application/json' });
       return res.end(JSON.stringify({ error: { message: "Unsupported parameter: 'foo' is not supported with this model." } }));
     }
-    const out = { is_receipt: true, date: '2026-05-03', store: 'テスト商店', total: 1500, category: 'ありえない分類', items: [{ name: 'ボール', price: 1500 }], text: '合計 1500' };
+    const out = { is_receipt: true, date: '2026-05-03', time: '7:05', store: 'テスト商店', total: 1500, category: 'ありえない分類', items: [{ name: 'ボール', price: 1500 }], text: '合計 1500' };
     res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify(out) } }] }));
+    res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify(out) } }], usage: { prompt_tokens: 3456, completion_tokens: 789 } }));
   });
 });
 
@@ -112,11 +117,59 @@ test('AIでの読み取り：キーはサーバーから送り、ジャンルは
   // 画像でないものは断る
   const bad = await fetch(base + '/api/analyze', { method: 'POST', body: JSON.stringify({ image: 'https://example.com/a.jpg' }) });
   assert.equal(bad.status, 400);
-  // GPT-5 系は考える量を low にして速く返してもらう
+  // 既定のモデルで、考える量を low にして速く返してもらう
+  assert.equal(lastAI.body.model, 'gpt-6.1-terra');
   assert.equal(lastAI.body.reasoning_effort, 'low');
+  // 時刻も読み取り、HH:MM に整える。スキーマでも時刻を求める
+  assert.equal(j.time, '07:05');
+  assert.ok(lastAI.body.response_format.json_schema.schema.required.includes('time'));
+  // 使ったトークン数を返し、設定画面の「前回の読み取り」にも出す
+  assert.deepEqual(j.usage, { input: 3456, output: 789 });
+  const st = await (await fetch(base + '/api/ai/status')).json();
+  assert.deepEqual(st.last.usage, { input: 3456, output: 789 });
+});
+
+test('提供が終わったモデル（gpt-5-mini）が設定されていても、後継のモデルで読み取る', async () => {
+  process.env.OPENAI_MODEL = 'gpt-5-mini';
+  try {
+    const st = await (await fetch(base + '/api/ai/status')).json();
+    assert.equal(st.savedModel, 'gpt-5-mini');
+    assert.equal(st.model, 'gpt-6.1-terra');
+    assert.deepEqual(st.retired, { model: 'gpt-5-mini', date: '2026-12-11', next: 'gpt-6.1-terra' });
+    const image = 'data:image/jpeg;base64,' + Buffer.from('fake').toString('base64');
+    const r = await fetch(base + '/api/analyze', { method: 'POST', body: JSON.stringify({ image }) });
+    assert.equal(r.status, 200);
+    assert.equal(lastAI.body.model, 'gpt-6.1-terra');
+    // 日付つきの版も同じ
+    process.env.OPENAI_MODEL = 'gpt-5-mini-2025-08-07';
+    assert.equal((await (await fetch(base + '/api/ai/status')).json()).model, 'gpt-6.1-terra');
+    // 接続確認で gpt-5-mini を名指しすると、提供終了と後継を教える
+    const t = JSON.parse((await call('POST', 'test', { model: 'gpt-5-mini' })).text);
+    assert.equal(t.ok, false);
+    assert.match(t.message, /提供を終えた/);
+    assert.match(t.message, /gpt-6\.1-terra/);
+  } finally {
+    delete process.env.OPENAI_MODEL;
+  }
+});
+
+test('モデルが無いときの 404 は、OpenAI の説明も出す', async () => {
+  process.env.OPENAI_MODEL = 'no-such';
+  try {
+    const image = 'data:image/jpeg;base64,' + Buffer.from('fake').toString('base64');
+    const r = await fetch(base + '/api/analyze', { method: 'POST', body: JSON.stringify({ image }) });
+    assert.equal(r.status, 502);
+    const j = await r.json();
+    assert.match(j.error, /404/);
+    assert.match(j.error, /モデル「no-such」/);
+    assert.match(j.error, /does not exist/);
+  } finally {
+    delete process.env.OPENAI_MODEL;
+  }
 });
 
 test('AI読み取りの失敗は理由が分かり、設定画面に前回の結果が出る', async () => {
+  await fetch(base + '/api/analyze', { method: 'POST', body: JSON.stringify({ image: 'data:image/jpeg;base64,' + Buffer.from('ok').toString('base64') }) });
   let st = await (await fetch(base + '/api/ai/status')).json();
   assert.equal(st.last.ok, true);
   fail400 = true;
@@ -151,7 +204,7 @@ test('状態の確認ではキーの末尾4文字だけを返す', async () => {
   const j = JSON.parse(r.text);
   assert.equal(j.configured, true);
   assert.equal(j.keyHint, 'ests');
-  assert.equal(j.model, 'gpt-5-mini');
+  assert.equal(j.model, 'gpt-6.1-terra');
   assert.ok(!r.text.includes('sk-test'));
 });
 
@@ -185,29 +238,34 @@ test('まちがったキーは保存しない', async () => {
 });
 
 test('正しいキーは data/.env（持ち主だけ読める）に保存され、すぐ使われる', async () => {
-  const r = await call('PUT', 'key', { key: NEW_KEY, model: 'gpt-5', password: pw() });
+  const r = await call('PUT', 'key', { key: NEW_KEY, model: 'gpt-6-luna', password: pw() });
   const j = JSON.parse(r.text);
   assert.equal(j.saved, true);
   assert.equal(j.test.ok, true);
   assert.equal(j.status.keyHint, 'wxyz');
-  assert.equal(j.status.model, 'gpt-5');
+  assert.equal(j.status.model, 'gpt-6-luna');
   assert.ok(!r.text.includes(NEW_KEY));
   const envFile = path.join(DATA, '.env');
   assert.match(fs.readFileSync(envFile, 'utf8'), /^OPENAI_API_KEY=sk-proj-NEWkey_for-tests-0123456789wxyz$/m);
-  assert.match(fs.readFileSync(envFile, 'utf8'), /^OPENAI_MODEL=gpt-5$/m);
+  assert.match(fs.readFileSync(envFile, 'utf8'), /^OPENAI_MODEL=gpt-6-luna$/m);
   assert.match(fs.readFileSync(envFile, 'utf8'), /^SECRET=1$/m); // ほかの行は残す
   if (process.platform !== 'win32') assert.equal(fs.statSync(envFile).mode & 0o777, 0o600);
   // 再起動しなくても、読み取りに新しいキーとモデルが使われる
   await fetch(base + '/api/analyze', { method: 'POST', body: JSON.stringify({ image: 'data:image/jpeg;base64,/9j/AA==', categories: ['用具費'] }) });
   assert.equal(lastAI.auth, 'Bearer ' + NEW_KEY);
-  assert.equal(lastAI.body.model, 'gpt-5');
+  assert.equal(lastAI.body.model, 'gpt-6-luna');
   const ping = await (await fetch(base + '/api/ping')).json();
-  assert.equal(ping.aiModel, 'gpt-5');
+  assert.equal(ping.aiModel, 'gpt-6-luna');
   // モデルだけ変える（キーはそのまま）
-  const m = JSON.parse((await call('PUT', 'key', { model: 'gpt-5-mini', password: pw() })).text);
+  const m = JSON.parse((await call('PUT', 'key', { model: 'gpt-6.1-terra', password: pw() })).text);
   assert.equal(m.saved, true);
   assert.equal(m.status.keyHint, 'wxyz');
-  assert.match(fs.readFileSync(envFile, 'utf8'), /^OPENAI_MODEL=gpt-5-mini$/m);
+  assert.match(fs.readFileSync(envFile, 'utf8'), /^OPENAI_MODEL=gpt-6\.1-terra$/m);
+  // 提供が終わったモデルは保存しない
+  const old = JSON.parse((await call('PUT', 'key', { model: 'gpt-5-mini', password: pw() })).text);
+  assert.equal(old.saved, false);
+  assert.match(old.test.message, /提供を終えた/);
+  assert.match(fs.readFileSync(envFile, 'utf8'), /^OPENAI_MODEL=gpt-6\.1-terra$/m);
 });
 
 test('キーを消すと AI は止まる', async () => {

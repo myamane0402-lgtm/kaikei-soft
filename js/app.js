@@ -9,6 +9,7 @@
   const Parser = window.KaikeiParser;
   const OCR = window.KaikeiOCR;
   const Prep = window.KaikeiPrep;
+  const Models = window.KaikeiModels;
 
   // ---------- 小さな道具 ----------
   const $ = (sel, el) => (el || document).querySelector(sel);
@@ -27,6 +28,11 @@
     const [y, m, d] = s.split('-').map(Number);
     const w = withWeek ? `（${WEEK[new Date(y, m - 1, d).getDay()]}）` : '';
     return `${y}/${pad(m)}/${pad(d)}${w}`;
+  }
+  /** "HH:MM" に整える。正しくなければ空文字 */
+  function validTime(v) {
+    const m = String(v || '').match(/^(\d{1,2}):(\d{2})/);
+    return m && +m[1] < 24 && +m[2] < 60 ? `${pad(+m[1])}:${m[2]}` : '';
   }
   function toInt(v) {
     const n = parseInt(String(v == null ? '' : v).normalize('NFKC').replace(/[^\d-]/g, ''), 10);
@@ -99,6 +105,7 @@
           : `<p>いまは、この端末の中で読み取っています。OpenAI（GPT）のAPIキーを設定すると、AIで読み取れるようになり、手書きの領収書や崩れた写真にも強くなります。</p>`
       }
       <div class="ai-status" id="ai-status">OpenAI の設定を確かめています…</div>
+      ${modelTableHtml()}
       <div class="btn-row wrap"><button class="btn" id="ai-test" type="button">🔌 接続を確認</button></div>
       <div class="notice" id="ai-result" hidden></div>
       <details class="ai-admin" id="ai-admin">
@@ -106,7 +113,14 @@
         <form id="ai-form" class="form-grid" autocomplete="off">
           <label class="full">管理パスワード<input type="password" name="password" autocomplete="current-password" required placeholder="Pi の data/admin-password.txt にあります"></label>
           <label class="full">新しいAPIキー（変えないときは空のまま）<input type="password" name="key" autocomplete="new-password" spellcheck="false" placeholder="sk-..."></label>
-          <label class="full"><span>モデル（変えないときは空のまま。ふつうは <span id="ai-default-model">gpt-5-mini</span>）</span><input type="text" name="model" spellcheck="false" placeholder="gpt-5-mini"></label>
+          <fieldset class="full model-pick"><legend>使うモデル（ふつうは <span id="ai-default-model">gpt-6.1-terra</span>）</legend>
+            ${Models.MODELS.map(
+              (m) => `<label class="model-opt"><input type="radio" name="modelPick" value="${esc(m.id)}"><span><b>${esc(m.name)}</b>　<span class="badge">${esc(m.tag)}</span><br>
+              <span class="muted small">1枚あたり ${esc(Models.fmtYen(Models.perReceiptUsd(m)))}（${esc(Models.fmtUsd(Models.perReceiptUsd(m)))}）・${esc(m.note)}</span></span></label>`
+            ).join('')}
+            <label class="model-opt"><input type="radio" name="modelPick" value="__other"><span><b>ほかのモデル</b><br><span class="muted small">画像を読めるモデルの名前を入れてください（料金はOpenAIの料金ページで確かめてください）</span>
+              <input type="text" name="model" spellcheck="false" placeholder="例: gpt-6.1-terra" disabled></span></label>
+          </fieldset>
           <div class="btn-row wrap full">
             <button class="btn primary" type="submit">確認して保存</button>
             <button class="btn" type="button" id="ai-test-new">保存せずに確認</button>
@@ -119,6 +133,38 @@
         }</p>
       </details>
       <div class="muted">${local}</div></div>`;
+  }
+  /** 画像を読めるモデルと、レシート1枚あたりの料金の目安 */
+  function modelTableHtml() {
+    const asOf = Models.PRICES_AS_OF.split('-').map(Number);
+    return `<details class="model-table" id="model-table" open><summary>モデルと料金の目安</summary>
+      <div class="table-wrap"><table class="model-grid"><thead><tr><th>モデル</th><th class="num">レシート1枚あたりの目安</th></tr></thead><tbody>${Models.MODELS.map((m) => {
+        const one = Models.perReceiptUsd(m);
+        return `<tr data-model="${esc(m.id)}"><td><b>${esc(m.name)}</b> <span class="badge">${esc(m.tag)}</span><span class="now-badge" hidden>使用中</span><div class="muted small">${esc(m.note)}</div>
+            <div class="muted small">${esc(m.id)}・100万トークンあたり 入力 $${m.input}／出力 $${m.output}</div></td>
+          <td class="num nowrap"><b>${esc(Models.fmtYen(one))}</b><div class="muted small">${esc(Models.fmtUsd(one))}</div><div class="muted small">100枚で${esc(Models.fmtYen(one * 100))}</div></td></tr>`;
+      }).join('')}</tbody></table></div>
+      <p class="muted small">料金は ${asOf[0]}年${asOf[1]}月${asOf[2]}日時点の OpenAI 公式料金（${esc(Models.PRICE_SOURCE.replace(/^https:\/\//, ''))}）です。
+      1枚あたりは、写真（約3,000トークン）と指示文で入力 約${Models.PER_RECEIPT.input.toLocaleString('ja-JP')}、読み取り結果で出力 約${Models.PER_RECEIPT.output.toLocaleString('ja-JP')}トークンとしたおおよその目安で、
+      レシートの長さで変わります。円は 1ドル＝${Models.YEN_PER_USD}円で計算しています（請求はドル建て）。読み取りのたびの実際の量は、下の「前回のAI読み取り」に出ます。</p></details>`;
+  }
+  function markCurrentModel(model) {
+    $$('#model-table tr[data-model]').forEach((tr) => {
+      const on = tr.dataset.model === model;
+      tr.classList.toggle('now', on);
+      const b = $('.now-badge', tr);
+      if (b) b.hidden = !on;
+    });
+    const form = $('#ai-form');
+    if (!form) return;
+    const known = Models.find(model);
+    const radios = $$('input[name=modelPick]', form);
+    const pick = radios.find((r) => r.value === (known ? model : '__other'));
+    if (pick && !radios.some((r) => r.checked && r.dataset.touched)) {
+      pick.checked = true;
+      form.model.disabled = !!known;
+      if (!known) form.model.value = model || '';
+    }
   }
   async function aiFetch(method, p, body) {
     const res = await fetch(DB.api('ai/' + p), {
@@ -139,13 +185,28 @@
           st.fromEnv ? '<br><span class="muted">キーは環境変数で渡されています。画面で変えても、Pi を再起動すると環境変数のキーに戻ります。</span>' : ''
         }`
       : 'APIキー：<b>未設定</b>';
+    if (st.retired) {
+      const r = st.retired;
+      el.innerHTML += `<br><span class="exp">設定のモデル「${esc(r.model)}」は OpenAI が ${esc(r.date.replace(/-/g, '/'))} に提供を終えたため、代わりに「${esc(
+        r.next
+      )}」を使っています。</span>`;
+    }
     if (st.last) {
       const t = new Date(st.last.at);
       const when = `${t.getMonth() + 1}/${t.getDate()} ${String(t.getHours()).padStart(2, '0')}:${String(t.getMinutes()).padStart(2, '0')}`;
+      const u = st.last.usage;
+      const cost = u ? Models.costUsd(st.last.model, u.input, u.output) : null;
       el.innerHTML += `<br>前回のAI読み取り（${esc(when)}）：${
         st.last.ok ? `<b>成功</b>（${Math.round(st.last.ms / 1000)}秒）` : `<b class="exp">失敗</b> ${esc(st.last.message)}`
+      }${
+        u
+          ? `<br><span class="muted">使った量：入力 ${u.input.toLocaleString('ja-JP')}・出力 ${u.output.toLocaleString('ja-JP')}トークン${
+              cost != null ? `（${esc(Models.fmtYen(cost))}・${esc(Models.fmtUsd(cost))}、${esc(st.last.model)}）` : ''
+            }</span>`
+          : ''
       }`;
     }
+    markCurrentModel(st.model);
     const dm = $('#ai-default-model');
     if (dm && st.defaultModel) dm.textContent = st.defaultModel;
   }
@@ -193,7 +254,21 @@
       busy(ev.target, false);
     });
     const form = $('#ai-form');
-    const values = () => ({ password: form.password.value, key: form.key.value.trim(), model: form.model.value.trim() });
+    const radios = $$('input[name=modelPick]', form);
+    radios.forEach((r) =>
+      r.addEventListener('change', () => {
+        radios.forEach((x) => (x.dataset.touched = '1'));
+        form.model.disabled = r.value !== '__other';
+        if (r.value === '__other') form.model.focus();
+      })
+    );
+    const pickedModel = () => {
+      const r = radios.find((x) => x.checked);
+      if (!r) return '';
+      return r.value === '__other' ? form.model.value.trim() : r.value;
+    };
+    // モデルは、選び直したときだけ送る
+    const values = () => ({ password: form.password.value, key: form.key.value.trim(), model: radios.some((x) => x.dataset.touched) ? pickedModel() : '' });
     $('#ai-test-new').addEventListener('click', async (ev) => {
       const v = values();
       if (!v.password) return form.password.reportValidity();
@@ -216,13 +291,14 @@
         if (v.key) body.key = v.key;
         if (v.model) body.model = v.model;
         if (!v.key && !v.model) {
-          showAiResult(false, '新しいAPIキーかモデル名を入れてください。');
+          showAiResult(false, '新しいAPIキーを入れるか、モデルを選び直してください。');
           busy(btn, false);
           return;
         }
         const r = await aiFetch('PUT', 'key', body);
         if (r.saved) {
           form.key.value = '';
+          radios.forEach((x) => delete x.dataset.touched);
           form.password.value = '';
           showAiResult(r.test.ok, r.test.ok ? '保存しました。' + r.test.message : '保存しました。ただし確認はできませんでした：' + r.test.message);
           busy(btn, false);
@@ -476,9 +552,13 @@
   }
 
   // ---------- 集計 ----------
-  const signed = (e) => (e.type === 'income' ? 1 : -1) * (Number(e.amount) || 0);
+  // 「集計から除外」にした記録は、金額を 0 として数える（帳簿には残す）
+  const counted = (e) => !e.excluded;
+  const amt = (e) => (e.excluded ? 0 : Number(e.amount) || 0);
+  const signed = (e) => (e.type === 'income' ? 1 : -1) * amt(e);
   function sorted(entries, order) {
-    const list = entries.slice().sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : (a.createdAt || 0) - (b.createdAt || 0)));
+    const key = (e) => e.date + ' ' + (e.time || '');
+    const list = entries.slice().sort((a, b) => (key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : (a.createdAt || 0) - (b.createdAt || 0)));
     return order === 'desc' ? list.reverse() : list;
   }
   function carryOver(p) {
@@ -488,7 +568,7 @@
     return bal;
   }
   function summarize(p) {
-    const list = state.entries.filter((e) => inPeriod(e, p));
+    const list = state.entries.filter((e) => inPeriod(e, p) && counted(e));
     const sum = { income: 0, expense: 0, byCat: { income: {}, expense: {} }, count: { income: {}, expense: {} }, list };
     list.forEach((e) => {
       const t = e.type === 'income' ? 'income' : 'expense';
@@ -577,7 +657,7 @@
       let inc = 0;
       let exp = 0;
       state.entries.forEach((e) => {
-        if (e.date.slice(0, 7) !== m) return;
+        if (e.date.slice(0, 7) !== m || !counted(e)) return;
         if (e.type === 'income') inc += Number(e.amount) || 0;
         else exp += Number(e.amount) || 0;
       });
@@ -596,16 +676,17 @@
   function entryRows(list, opts) {
     const o = opts || {};
     const bal = o.balance ? runningBalances() : null;
+    const dup = dupGroups();
     return list
       .map((e) => {
         const isInc = e.type === 'income';
-        return `<tr class="entry-row${o.select && state.select.ids.has(e.id) ? ' sel' : ''}" data-id="${esc(e.id)}" tabindex="0">
-          ${o.select ? selCell(e.id) : ''}<td class="nowrap c-date">${fmtDate(e.date)}</td>
+        return `<tr class="entry-row${o.select && state.select.ids.has(e.id) ? ' sel' : ''}${e.excluded ? ' excluded' : ''}" data-id="${esc(e.id)}" tabindex="0">
+          ${o.select ? selCell(e.id) : ''}<td class="nowrap c-date">${fmtDate(e.date)}${timeHtml(e)}</td>
           <td class="c-cat">${chip(e.category, isInc ? 'income' : 'expense')}</td>
-          <td class="desc"><div>${esc(e.payee || '')}</div>${e.memo ? `<div class="muted small">${esc(e.memo)}</div>` : ''}</td>
+          <td class="desc"><div>${esc(e.payee || '')}${entryBadges(e, dup)}</div>${e.memo ? `<div class="muted small">${esc(e.memo)}</div>` : ''}</td>
           <td class="num inc">${isInc ? yen(e.amount) : ''}</td>
           <td class="num exp">${isInc ? '' : yen(e.amount)}</td>
-          ${bal ? `<td class="num c-bal">${yen(bal.get(e.id))}</td>` : ''}
+          ${bal ? `<td class="num c-bal">${e.excluded ? '' : yen(bal.get(e.id))}</td>` : ''}
           <td class="center c-rc">${e.receiptId ? '<span title="レシートあり" aria-label="レシートあり">📎</span>' : ''}</td>
         </tr>`;
       })
@@ -736,6 +817,7 @@
         <button class="btn" id="print-report">🖨️ 収支報告書を印刷</button>
       </div>
       ${needBackup ? `<div class="notice">💾 しばらくバックアップを保存していません。<a href="#settings" data-go="settings">設定</a>から保存しておくと安心です。</div>` : ''}
+      ${dupNoticeHtml(dupGroups(), () => true)}
       <div class="cards">
         <div class="stat"><div class="stat-label">前期からの繰越</div><div class="stat-value">${yen(s.carry)}</div></div>
         <div class="stat inc"><div class="stat-label">収入</div><div class="stat-value">${yen(s.income)}</div></div>
@@ -753,6 +835,7 @@
         <tbody>${entryRows(recent)}</tbody></table></div>
       </div>`;
     bindPeriodSelect('home-period');
+    bindDupNotice(el);
     $$('[data-go]', el).forEach((b) =>
       b.addEventListener('click', (ev) => {
         ev.preventDefault();
@@ -767,6 +850,151 @@
       })
     );
     bindEntryRows(el);
+  }
+
+  // ---------- 同じレシートの重複 ----------
+  function normPayee(s) {
+    return String(s || '')
+      .normalize('NFKC')
+      .toLowerCase()
+      .replace(/[\s・･\-ー_.,、。()（）「」『』【】]/g, '');
+  }
+  /** 2つの記録が「同じレシート」らしいか（同じ写真か、支出で日付・金額・お店・時刻が食い違わない） */
+  function sameReceipt(a, b) {
+    if (a === b || (a.id && a.id === b.id)) return false;
+    if (a.type === 'income' || b.type === 'income') return false;
+    if (a.imageHash && b.imageHash && a.imageHash === b.imageHash) return true;
+    if (a.date !== b.date || Number(a.amount) !== Number(b.amount) || !(Number(a.amount) > 0)) return false;
+    if (a.time && b.time && a.time !== b.time) return false;
+    const pa = normPayee(a.payee);
+    const pb = normPayee(b.payee);
+    return !(pa && pb && pa !== pb);
+  }
+  /** 重複している記録のまとまりを探す。「重複ではない」にした組どうしは数えない */
+  function dupGroups() {
+    const ex = state.entries.filter((e) => e.type !== 'income');
+    const parent = new Map(ex.map((e) => [e.id, e.id]));
+    const root = (id) => {
+      while (parent.get(id) !== id) id = parent.get(id);
+      return id;
+    };
+    const buckets = new Map();
+    const put = (k, e) => (buckets.get(k) || buckets.set(k, []).get(k)).push(e);
+    ex.forEach((e) => {
+      put('d:' + e.date + '|' + Number(e.amount), e);
+      if (e.imageHash) put('h:' + e.imageHash, e);
+    });
+    buckets.forEach((list) => {
+      for (let i = 0; i < list.length; i++)
+        for (let j = i + 1; j < list.length; j++) {
+          const a = list[i];
+          const b = list[j];
+          if (a.dupOk && b.dupOk) continue;
+          if (sameReceipt(a, b)) parent.set(root(a.id), root(b.id));
+        }
+    });
+    const groups = new Map();
+    ex.forEach((e) => {
+      const r = root(e.id);
+      (groups.get(r) || groups.set(r, []).get(r)).push(e);
+    });
+    const all = Array.from(groups.values())
+      .filter((g) => g.length > 1)
+      .map((g) => sorted(g, 'asc').sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0)));
+    const byId = new Map();
+    all.forEach((g) => g.forEach((e) => byId.set(e.id, g)));
+    // まだ2件以上が集計に入っている組だけが「要確認」
+    const open = all.filter((g) => g.filter(counted).length > 1);
+    const openIds = new Set();
+    open.forEach((g) => g.forEach((e) => counted(e) && openIds.add(e.id)));
+    return { all, open, byId, openIds };
+  }
+  function entryBadges(e, dup) {
+    let b = '';
+    if (e.excluded) b += '<span class="badge excl" title="合計に入れていません">集計から除外</span>';
+    else if (dup && dup.openIds.has(e.id)) b += '<span class="badge dup" title="同じ内容の記録がほかにもあります">重複?</span>';
+    return b;
+  }
+  function timeHtml(e) {
+    return e.time ? ` <span class="c-time">${esc(e.time)}</span>` : '';
+  }
+  /** 残す1件を選ぶ：集計に入っているもの → レシート画像があるもの → 先に登録したもの */
+  function keeperOf(g) {
+    return g.slice().sort((a, b) => (counted(b) - counted(a)) || (!!b.receiptId - !!a.receiptId) || (a.createdAt || 0) - (b.createdAt || 0))[0];
+  }
+  function dupNoticeHtml(dup, inView) {
+    const n = dup.open.filter((g) => g.some(inView)).length;
+    if (!n) return '';
+    return `<div class="notice dup-notice">⚠️ 同じレシートが2回以上登録されているようです（${n}組）。
+      <button class="btn small" data-act="dup-open">確かめる</button></div>`;
+  }
+  function bindDupNotice(el) {
+    const b = $('[data-act=dup-open]', el);
+    if (b) b.addEventListener('click', () => openDupDialog());
+  }
+  async function updateEntries(list, patch) {
+    for (const e of list) await saveEntry(Object.assign({}, e, patch));
+  }
+  function openDupDialog(onlyId) {
+    const dup = dupGroups();
+    let groups = dup.all.filter((g) => g.filter(counted).length > 1 || (onlyId && g.some((e) => e.id === onlyId)));
+    if (onlyId) groups = groups.filter((g) => g.some((e) => e.id === onlyId));
+    const body = $('#modal-body');
+    const rowHtml = (e, keep) => `<tr class="${e.excluded ? 'excluded' : ''}">
+        <td class="nowrap">${fmtDate(e.date)}${timeHtml(e)}</td>
+        <td class="desc"><div>${esc(e.payee || '（お店名なし）')}</div><div class="muted small">${esc(e.category)}${e.receiptId ? '・📎画像あり' : ''}${
+          e.createdAt ? `・${esc(fmtStamp(e.createdAt))} に登録` : ''
+        }</div></td>
+        <td class="num">${yen(e.amount)}</td>
+        <td class="nowrap">${e.excluded ? '<span class="badge excl">除外中</span>' : keep ? '<span class="badge keep">残す候補</span>' : ''}
+          <button class="link-btn" data-open="${esc(e.id)}">開く</button></td></tr>`;
+    body.innerHTML = `
+      <div class="modal-head"><h2>同じレシートの確認</h2><span class="spacer"></span><button class="icon-btn" data-act="close" aria-label="閉じる">✕</button></div>
+      ${
+        groups.length
+          ? `<p class="muted small">日付・金額・お店（時刻があれば時刻も）が同じ記録や、同じ写真から作った記録をまとめています。1件だけ残して、ほかを削除するか集計から除外してください。別々の買い物なら「重複ではない」を押します。</p>
+        ${groups
+          .map((g, i) => {
+            const keep = keeperOf(g);
+            const extra = g.filter((e) => e !== keep);
+            return `<div class="dup-group card" data-g="${i}">
+              <div class="table-wrap"><table class="ledger compact"><tbody>${g.map((e) => rowHtml(e, e === keep)).join('')}</tbody></table></div>
+              <div class="btn-row wrap">
+                <button class="btn small danger" data-do="delete" data-g="${i}">「残す候補」以外の${extra.length}件を削除</button>
+                <button class="btn small" data-do="exclude" data-g="${i}">「残す候補」以外を集計から除外</button>
+                <button class="btn small" data-do="notdup" data-g="${i}">重複ではない</button>
+              </div></div>`;
+          })
+          .join('')}`
+          : '<div class="empty">確かめが必要な重複はありません。</div>'
+      }
+      <div class="btn-row"><button class="btn" data-act="close">閉じる</button></div>`;
+    $$('[data-act=close]', body).forEach((b) => b.addEventListener('click', closeModal));
+    $$('[data-open]', body).forEach((b) => b.addEventListener('click', () => openEditor(b.dataset.open)));
+    $$('[data-do]', body).forEach((b) =>
+      b.addEventListener('click', async () => {
+        const g = groups[+b.dataset.g];
+        const keep = keeperOf(g);
+        const extra = g.filter((e) => e !== keep);
+        if (b.dataset.do === 'delete') {
+          if (!(await confirmAndDelete(extra.map((e) => e.id)))) return;
+        } else if (b.dataset.do === 'exclude') {
+          await updateEntries(extra, { excluded: true });
+          await updateEntries([keep], { excluded: false });
+          toast(`${extra.length}件を集計から除外しました`);
+        } else {
+          await updateEntries(g, { dupOk: true });
+          toast('重複ではないものとして覚えました');
+        }
+        render();
+        openDupDialog(onlyId);
+      })
+    );
+    if (!modal().open) modal().showModal();
+  }
+  function fmtStamp(ms) {
+    const t = new Date(ms);
+    return `${t.getMonth() + 1}/${t.getDate()} ${pad(t.getHours())}:${pad(t.getMinutes())}`;
   }
 
   // ---------- 帳簿 ----------
@@ -794,15 +1022,18 @@
     const list = ledgerList();
     const sel = selecting();
     const selTop = selectBarHtml(list.map((e) => e.id));
-    const inc = list.filter((e) => e.type === 'income').reduce((a, e) => a + (Number(e.amount) || 0), 0);
-    const exp = list.filter((e) => e.type !== 'income').reduce((a, e) => a + (Number(e.amount) || 0), 0);
+    const inc = list.filter((e) => e.type === 'income').reduce((a, e) => a + amt(e), 0);
+    const exp = list.filter((e) => e.type !== 'income').reduce((a, e) => a + amt(e), 0);
+    const nCounted = list.filter(counted).length;
+    const nExcl = list.length - nCounted;
+    const dup = dupGroups();
     let body = '';
     if (!list.length) {
       body = `<div class="empty">この条件の記録はありません。</div>`;
     } else if (!f.group) {
       body = `<div class="table-wrap"><table class="ledger"><thead><tr>${sel ? '<th class="c-sel"></th>' : ''}<th>日付</th><th>ジャンル</th><th>内容</th><th class="num">収入</th><th class="num">支出</th><th class="num">残高</th><th></th></tr></thead>
         <tbody>${entryRows(sorted(list, f.order), { balance: true, select: sel })}</tbody>
-        <tfoot><tr><td colspan="${sel ? 4 : 3}">合計（${list.length}件）</td><td class="num inc">${yen(inc)}</td><td class="num exp">${yen(exp)}</td><td colspan="2"></td></tr></tfoot></table></div>`;
+        <tfoot><tr><td colspan="${sel ? 4 : 3}">合計（${nCounted}件${nExcl ? `・除外${nExcl}件は含まない` : ''}）</td><td class="num inc">${yen(inc)}</td><td class="num exp">${yen(exp)}</td><td colspan="2"></td></tr></tfoot></table></div>`;
     } else {
       ['income', 'expense'].forEach((type) => {
         const ofType = list.filter((e) => (type === 'income' ? e.type === 'income' : e.type !== 'income'));
@@ -815,16 +1046,16 @@
           const ib = order.indexOf(b);
           return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib);
         });
-        const total = ofType.reduce((a, e) => a + (Number(e.amount) || 0), 0);
+        const total = ofType.reduce((a, e) => a + amt(e), 0);
         body += `<h3 class="group-title ${type}">${type === 'income' ? '収入' : '支出'}　${yen(total)}</h3>`;
         names.forEach((name) => {
           const g = sorted(groups[name], f.order);
-          const sum = g.reduce((a, e) => a + (Number(e.amount) || 0), 0);
-          body += `<details class="group" open><summary>${chip(name, type)}<span class="muted">${g.length}件</span><span class="group-sum">${yen(sum)}</span></summary>
+          const sum = g.reduce((a, e) => a + amt(e), 0);
+          body += `<details class="group" open><summary>${chip(name, type)}<span class="muted">${g.filter(counted).length}件</span><span class="group-sum">${yen(sum)}</span></summary>
             <div class="table-wrap"><table class="ledger compact"><tbody>${g
               .map(
-                (e) => `<tr class="entry-row${sel && state.select.ids.has(e.id) ? ' sel' : ''}" data-id="${esc(e.id)}" tabindex="0">${sel ? selCell(e.id) : ''}<td class="nowrap c-date">${fmtDate(e.date)}</td>
-                <td class="desc"><div>${esc(e.payee || '')}</div>${e.memo ? `<div class="muted small">${esc(e.memo)}</div>` : ''}</td>
+                (e) => `<tr class="entry-row${sel && state.select.ids.has(e.id) ? ' sel' : ''}${e.excluded ? ' excluded' : ''}" data-id="${esc(e.id)}" tabindex="0">${sel ? selCell(e.id) : ''}<td class="nowrap c-date">${fmtDate(e.date)}${timeHtml(e)}</td>
+                <td class="desc"><div>${esc(e.payee || '')}${entryBadges(e, dup)}</div>${e.memo ? `<div class="muted small">${esc(e.memo)}</div>` : ''}</td>
                 <td class="num c-amt">${yen(e.amount)}</td><td class="center c-rc">${e.receiptId ? '📎' : ''}</td></tr>`
               )
               .join('')}</tbody></table></div></details>`;
@@ -849,12 +1080,14 @@
         ${selTop}
         <button class="btn" id="lg-csv">📄 CSV（Excel）で書き出す</button>
       </div>
-      <div class="summary-line">${list.length}件　収入 <b class="inc">${yen(inc)}</b>　支出 <b class="exp">${yen(exp)}</b>　差引 <b>${yen(inc - exp)}</b>${
+      ${sel ? '' : dupNoticeHtml(dup, (e) => inPeriod(e))}
+      <div class="summary-line">${nCounted}件${nExcl ? `（ほかに集計から除外 ${nExcl}件）` : ''}　収入 <b class="inc">${yen(inc)}</b>　支出 <b class="exp">${yen(exp)}</b>　差引 <b>${yen(inc - exp)}</b>${
         list.length && !sel ? '<span class="muted small hint-inline">記録を押すと編集・削除できます</span>' : ''
       }</div>
       ${selectPanelHtml()}
       ${body}`;
     bindPeriodSelect('ledger-period');
+    bindDupNotice(el);
     $('#lg-type').value = f.type;
     $('#lg-cat').value = f.category;
     $('#lg-order').value = f.order;
@@ -937,8 +1170,53 @@
     if (selected && !list.includes(selected)) list.push(selected);
     return list.map((c) => `<option ${c === selected ? 'selected' : ''}>${esc(c)}</option>`).join('');
   }
-  function findDuplicate(date, amount, exceptId) {
-    return state.entries.find((e) => e.id !== exceptId && e.type !== 'income' && e.date === date && Number(e.amount) === Number(amount));
+  /** 写真ファイルの中身から作る目印（同じ写真をもう一度選んだときに気づくため。暗号用ではない） */
+  async function fileHash(file) {
+    try {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      let h1 = 0xdeadbeef ^ bytes.length;
+      let h2 = 0x41c6ce57 ^ bytes.length;
+      for (let i = 0; i < bytes.length; i++) {
+        h1 = Math.imul(h1 ^ bytes[i], 2654435761);
+        h2 = Math.imul(h2 ^ bytes[i], 1597334677);
+      }
+      h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+      h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+      return bytes.length.toString(36) + '-' + (h2 >>> 0).toString(36) + (h1 >>> 0).toString(36);
+    } catch (e) {
+      return '';
+    }
+  }
+  /** 読み取り中のレシートが、登録済みの記録やほかの読み取り結果と同じらしいか */
+  function scanDuplicate(item, entriesOnly) {
+    const d = item.data;
+    if (!d) return null;
+    const me = { type: 'expense', date: d.date, time: d.time || '', amount: toInt(d.amount), payee: d.store, imageHash: item.hash || '' };
+    const saved = state.entries.find((e) => sameReceipt(me, e));
+    if (saved) return { entry: saved, samePhoto: !!(me.imageHash && saved.imageHash === me.imageHash) };
+    if (entriesOnly) return null;
+    const other = state.scan.find(
+      (s) =>
+        s !== item &&
+        s.status === 'done' &&
+        s.data &&
+        sameReceipt(me, { id: s.id, type: 'expense', date: s.data.date, time: s.data.time || '', amount: toInt(s.data.amount), payee: s.data.store, imageHash: s.hash || '' })
+    );
+    if (other) return { scan: other, samePhoto: !!(me.imageHash && other.hash === me.imageHash) };
+    return null;
+  }
+  function dupWarnHtml(item) {
+    const dup = scanDuplicate(item);
+    if (!dup) return '';
+    if (dup.scan) {
+      return `<div class="notice warn">⚠️ ${dup.samePhoto ? '同じ写真が2回選ばれています' : '同じ内容のレシートがこの画面にもう1枚あります'}。同じものなら、どちらかを「取り消す」で消してください。</div>`;
+    }
+    const e = dup.entry;
+    return `<div class="notice warn">⚠️ ${dup.samePhoto ? 'この写真はすでに登録されています' : '同じレシートがすでに登録されているようです'}：${esc(fmtDate(e.date))}${e.time ? ' ' + esc(e.time) : ''} ${esc(
+      e.payee || e.category
+    )} ${yen(e.amount)}${e.excluded ? '（集計から除外中）' : ''}
+      <div class="btn-row wrap"><button class="btn small" data-act="dup-see" data-id="${esc(e.id)}">登録済みの記録を見る</button><button class="btn small" data-act="dup-skip">保存しないで閉じる</button></div>
+      <div class="muted small">別の買い物なら、そのまま保存してかまいません。</div></div>`;
   }
 
   // ---------- レシート読み取り ----------
@@ -1027,6 +1305,7 @@
     if (!cats.includes(category)) category = Cat.guessCategory({ store: r.store, items: r.items || [], text: r.text || '' }, cats, state.settings.storeRules).category;
     item.data = {
       date: r.date || todayStr(),
+      time: r.time || '',
       store: r.store || '',
       amount: r.total || '',
       category,
@@ -1047,6 +1326,7 @@
     item.error = null;
     renderScanCard(item);
     try {
+      if (item.hash == null) item.hash = await fileHash(item.file);
       item.blob = await OCR.compress(item.file, item.rotation);
       if (item.url) URL.revokeObjectURL(item.url);
       item.url = URL.createObjectURL(item.blob);
@@ -1094,6 +1374,7 @@
       const guess = Cat.guessCategory(parsed, state.settings.categories.expense, state.settings.storeRules);
       item.data = {
         date: parsed.date || todayStr(),
+        time: parsed.time || '',
         store: parsed.store,
         amount: parsed.total || '',
         category: guess.category,
@@ -1115,7 +1396,7 @@
       console.error(e);
       item.status = 'error';
       item.error = e && e.message ? e.message : '読み取りに失敗しました';
-      if (!item.data) item.data = { date: todayStr(), store: '', amount: '', category: 'その他', memo: '', items: [], text: '' };
+      if (!item.data) item.data = { date: todayStr(), time: '', store: '', amount: '', category: 'その他', memo: '', items: [], text: '' };
     }
     renderScanCard(item);
     renderScanHeader();
@@ -1145,14 +1426,15 @@
     } else {
       const d = item.data;
       const h = item.hints || {};
-      const dup = d.amount ? findDuplicate(d.date, d.amount) : null;
       form = `
         ${item.error ? `<div class="notice error">⚠️ ${esc(item.error)} 内容を手で入力して保存することもできます。</div>` : ''}
         ${h.readBy ? `<div class="read-by ${h.reader === 'ai' ? 'ai' : 'local'}">${h.reader === 'ai' ? '🤖' : '📱'} 読み取り：${esc(h.readBy)}</div>` : ''}
         ${h.aiNote ? `<div class="notice">${esc(h.aiNote)}</div>` : ''}
         ${h.lowConf ? `<div class="notice">文字がはっきり読み取れなかったかもしれません。内容をよく確認してください。</div>` : ''}
         <div class="form-grid">
-          <label>日付${h.noDate ? '<span class="hint">読み取れなかったので今日の日付です</span>' : ''}<input type="date" class="f-date" value="${esc(d.date)}" required></label>
+          <label>日付・時刻${h.noDate ? '<span class="hint">日付を読み取れなかったので今日です</span>' : ''}<span class="dt"><input type="date" class="f-date" value="${esc(
+            d.date
+          )}" required><input type="time" class="f-time" value="${esc(d.time || '')}" aria-label="時刻（任意）" title="時刻（任意）"></span></label>
           <label>金額（円）${h.noTotal ? '<span class="hint">読み取れませんでした</span>' : ''}<input type="text" inputmode="numeric" class="f-amount big-input" value="${esc(d.amount)}" placeholder="例: 1200" required></label>
           <label class="full">お店・支払先<input type="text" class="f-store" value="${esc(d.store)}" placeholder="例: スポーツショップ○○"></label>
           <label>ジャンル<span class="hint ok">${h.learned ? '以前の選択から自動で選びました' : h.ai ? 'AIが選びました' : '自動で選びました'}</span>
@@ -1160,7 +1442,7 @@
           <label>メモ<input type="text" class="f-memo" value="${esc(d.memo)}" placeholder="例: 練習用ボール"></label>
         </div>
         ${itemsEditorHtml(d.items)}
-        <div class="dup-warn">${dup ? `<div class="notice">⚠️ 同じ日付・同じ金額の支出がすでにあります（${esc(dup.payee || dup.category)}）。二重登録に気をつけてください。</div>` : ''}</div>
+        <div class="dup-warn">${dupWarnHtml(item)}</div>
         <details class="raw"><summary>${h.ai ? 'AIが読み取った文字を見る' : '読み取った文字を見る'}</summary>${
           item.prepUrl ? `<p class="muted small">読み取りに使った画像（切り抜き・補正したもの）：</p><img class="prep-img" src="${item.prepUrl}" alt="読み取りに使った画像" data-act="zoom-prep">` : ''
         }<pre>${esc(d.text || '（なし）')}</pre></details>
@@ -1196,25 +1478,39 @@
     const sync = () => {
       const d = item.data;
       d.date = $('.f-date', card).value;
+      d.time = $('.f-time', card).value;
       d.amount = $('.f-amount', card).value;
       d.store = $('.f-store', card).value;
       d.category = $('.f-cat', card).value;
       d.memo = $('.f-memo', card).value;
       d.items = readItems(card);
-      const dup = toInt(d.amount) ? findDuplicate(d.date, toInt(d.amount)) : null;
-      $('.dup-warn', card).innerHTML = dup
-        ? `<div class="notice">⚠️ 同じ日付・同じ金額の支出がすでにあります（${esc(dup.payee || dup.category)}）。二重登録に気をつけてください。</div>`
-        : '';
+      $('.dup-warn', card).innerHTML = dupWarnHtml(item);
     };
     card.addEventListener('input', sync);
     card.addEventListener('change', sync);
     bindItemsEditor($('.items', card), () => $('.f-amount', card));
     $('[data-act=save]', card).addEventListener('click', () => saveScan(item));
-    $('[data-act=discard]', card).addEventListener('click', () => {
-      if (!confirm('この読み取り結果を取り消しますか？（保存されません）')) return;
+    const drop = () => {
       card.remove();
       state.scan = state.scan.filter((s) => s !== item);
       renderScanHeader();
+      state.scan.forEach((s) => {
+        const c = $('#scan-' + s.id + ' .dup-warn');
+        if (c && s.status === 'done') c.innerHTML = dupWarnHtml(s);
+      });
+    };
+    $('[data-act=discard]', card).addEventListener('click', () => {
+      if (!confirm('この読み取り結果を取り消しますか？（保存されません）')) return;
+      drop();
+    });
+    $('.dup-warn', card).addEventListener('click', (ev) => {
+      const b = ev.target.closest('button');
+      if (!b) return;
+      if (b.dataset.act === 'dup-see') openEditor(b.dataset.id);
+      if (b.dataset.act === 'dup-skip') {
+        drop();
+        toast('保存せずに閉じました');
+      }
     });
   }
   async function saveScan(item, quiet) {
@@ -1231,6 +1527,7 @@
       id: DB.newId(),
       type: 'expense',
       date: d.date,
+      time: validTime(d.time),
       category: d.category,
       payee: d.store.trim(),
       amount,
@@ -1239,6 +1536,7 @@
       receiptId,
       ocrText: d.text || '',
       readBy: (item.hints && item.hints.readBy) || '',
+      imageHash: item.hash || '',
     };
     await saveEntry(entry);
     if (entry.payee) {
@@ -1268,7 +1566,7 @@
       </div>
       <form class="card" id="input-form" autocomplete="off">
         <div class="form-grid">
-          <label>日付<input type="date" name="date" value="${todayStr()}" required></label>
+          <label>日付・時刻<span class="dt"><input type="date" name="date" value="${todayStr()}" required><input type="time" name="time" aria-label="時刻（任意）" title="時刻（任意）"></span></label>
           <label>ジャンル<select name="category">${categoryOptions(type, isInc ? '会費' : 'その他')}</select></label>
           <label class="full">${isInc ? '誰から・何のお金か' : 'お店・支払先'}<input type="text" name="payee" placeholder="${isInc ? '例: 4月分会費' : '例: ○○体育館'}"></label>
           ${
@@ -1325,6 +1623,7 @@
         id: DB.newId(),
         type,
         date: form.date.value,
+        time: validTime(form.time.value),
         category: form.category.value,
         payee: form.payee.value.trim(),
         amount,
@@ -1349,22 +1648,25 @@
     const without = state.entries.filter((e) => !e.receiptId && e.type !== 'income' && inPeriod(e));
     const sel = selecting();
     const selTop = selectBarHtml(withImg.map((e) => e.id));
+    const dupRc = dupGroups();
     el.innerHTML = `
       <h2>レシート保管</h2>
       <div class="toolbar"><label>期間 ${periodSelectHtml('rc-period')}</label><span class="spacer"></span>
         <span class="muted">${withImg.length}枚${without.length ? `／レシートのない支出 ${without.length}件` : ''}</span>${selTop}</div>
       ${withImg.length ? (sel ? '' : '<p class="muted small">レシートを押すと編集・削除できます。まとめて消すときは「選んで削除」を押してください。</p>') : '<div class="empty">この期間のレシート画像はありません。</div>'}
       ${selectPanelHtml()}
+      ${sel ? '' : dupNoticeHtml(dupRc, (e) => inPeriod(e))}
       <div class="gallery${sel ? ' selecting' : ''}">${withImg
         .map(
           (e) => `<button class="rc-card${sel && state.select.ids.has(e.id) ? ' sel' : ''}" data-id="${esc(e.id)}"${sel ? ` aria-pressed="${state.select.ids.has(e.id)}"` : ''}>${
             sel ? `<span class="checkbox${state.select.ids.has(e.id) ? ' on' : ''}" aria-hidden="true"></span>` : ''
           }<div class="rc-thumb" data-rid="${esc(e.receiptId)}"></div>
-          <div class="rc-info"><div class="rc-top"><span>${fmtDate(e.date)}</span><b>${yen(e.amount)}</b></div>
-          <div class="rc-payee">${esc(e.payee || '（お店名なし）')}</div>${chip(e.category, e.type === 'income' ? 'income' : 'expense')}</div></button>`
+          <div class="rc-info"><div class="rc-top"><span>${fmtDate(e.date)}${timeHtml(e)}</span><b class="${e.excluded ? 'struck' : ''}">${yen(e.amount)}</b></div>
+          <div class="rc-payee">${esc(e.payee || '（お店名なし）')}${entryBadges(e, dupRc)}</div>${chip(e.category, e.type === 'income' ? 'income' : 'expense')}</div></button>`
         )
         .join('')}</div>`;
     bindPeriodSelect('rc-period');
+    bindDupNotice(el);
     $$('.rc-card', el).forEach((c) =>
       c.addEventListener('click', () => (selecting() ? toggleSelect(c.dataset.id, c) : openEditor(c.dataset.id)))
     );
@@ -1395,6 +1697,10 @@
     let removeImage = false;
     const url = await imageUrl(e.receiptId);
     const body = $('#modal-body');
+    const edGroup = dupGroups().byId.get(e.id);
+    const edDup = edGroup
+      ? `<div class="notice warn">⚠️ 同じレシートらしい記録がほかに${edGroup.length - 1}件あります。<button class="btn small" data-act="dup-group">並べて確かめる</button></div>`
+      : '';
     body.innerHTML = `
       <div class="modal-head"><h2>記録の編集</h2><span class="spacer"></span><button class="btn small danger" data-act="delete">🗑 削除</button><button class="icon-btn" data-act="close" aria-label="閉じる">✕</button></div>
       <div class="editor">
@@ -1405,13 +1711,17 @@
         <div class="ed-form">
           <div class="seg" role="group" aria-label="収入か支出か"><button data-type="income">＋ 収入</button><button data-type="expense">− 支出</button></div>
           <div class="form-grid">
-            <label>日付<input type="date" class="f-date" value="${esc(e.date)}"></label>
+            <label>日付・時刻<span class="dt"><input type="date" class="f-date" value="${esc(e.date)}"><input type="time" class="f-time" value="${esc(
+              e.time || ''
+            )}" aria-label="時刻（任意）" title="時刻（任意）"></span></label>
             <label>金額（円）<input type="text" inputmode="numeric" class="f-amount big-input" value="${esc(e.amount)}"></label>
             <label class="full">お店・支払先・相手<input type="text" class="f-store" value="${esc(e.payee || '')}"></label>
             <label>ジャンル<select class="f-cat"></select></label>
             <label>メモ<input type="text" class="f-memo" value="${esc(e.memo || '')}"></label>
           </div>
           ${itemsEditorHtml(e.items)}
+          <label class="check excl-check"><input type="checkbox" class="f-excl" ${e.excluded ? 'checked' : ''}> 集計から除外する<span class="muted small">（重複したレシートなど。帳簿には残り、合計には入りません）</span></label>
+          ${edDup}
           ${e.readBy ? `<p class="muted small">読み取り：${esc(e.readBy)}</p>` : ''}
           ${e.ocrText ? `<details class="raw"><summary>読み取った文字を見る</summary><pre>${esc(e.ocrText)}</pre></details>` : ''}
           <div class="btn-row">
@@ -1433,6 +1743,8 @@
     $$('[data-type]', body).forEach((b) => b.addEventListener('click', () => setType(b.dataset.type)));
     bindItemsEditor($('.items', body), () => $('.f-amount', body));
     $$('[data-act=close]', body).forEach((b) => b.addEventListener('click', closeModal));
+    const dg = $('[data-act=dup-group]', body);
+    if (dg) dg.addEventListener('click', () => openDupDialog(e.id));
     const zoom = $('[data-act=zoom]', body);
     if (zoom) zoom.addEventListener('click', () => window.open(url, '_blank'));
     $('[data-act=img]', body).addEventListener('change', async (ev) => {
@@ -1460,6 +1772,8 @@
       const updated = Object.assign({}, e, {
         type,
         date,
+        time: validTime($('.f-time', body).value),
+        excluded: $('.f-excl', body).checked,
         amount,
         payee: $('.f-store', body).value.trim(),
         category: catSel.value,
@@ -1662,15 +1976,17 @@
     return /[",\n\r]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
   }
   function exportCsv(list) {
-    const head = ['日付', '種類', 'ジャンル', 'お店・相手', 'メモ', '収入', '支出', '品目', 'レシート画像'];
+    const head = ['日付', '時刻', '種類', 'ジャンル', 'お店・相手', 'メモ', '収入', '支出', '集計', '品目', 'レシート画像'];
     const rows = list.map((e) => [
       e.date,
+      e.time || '',
       e.type === 'income' ? '収入' : '支出',
       e.category,
       e.payee || '',
       e.memo || '',
       e.type === 'income' ? e.amount : '',
       e.type === 'income' ? '' : e.amount,
+      e.excluded ? '除外' : '',
       (e.items || []).map((i) => `${i.name} ${i.price}`).join(' / '),
       e.receiptId ? 'あり' : '',
     ]);
@@ -1705,6 +2021,7 @@
       id: safeId(e.id) || DB.newId(),
       type: e.type === 'income' ? 'income' : 'expense',
       date,
+      time: validTime(e.time),
       category: String(e.category || 'その他').slice(0, 40),
       payee: String(e.payee || '').slice(0, 200),
       amount: Math.max(0, toInt(e.amount)),
@@ -1713,6 +2030,9 @@
       receiptId: safeId(e.receiptId),
       ocrText: e.ocrText ? String(e.ocrText).slice(0, 20000) : '',
       readBy: e.readBy ? String(e.readBy).slice(0, 80) : '',
+      excluded: e.excluded === true,
+      dupOk: e.dupOk === true,
+      imageHash: /^[a-z0-9-]{1,40}$/.test(String(e.imageHash || '')) ? e.imageHash : '',
       createdAt: Number(e.createdAt) || Date.now(),
       updatedAt: Number(e.updatedAt) || Date.now(),
     };
@@ -1810,7 +2130,7 @@
         detail
           ? `<h2 class="pr-break">明細</h2><table class="pr-table small"><thead><tr><th style="width:15%">日付</th><th style="width:17%">科目</th><th>内容</th><th class="num" style="width:14%">収入</th><th class="num" style="width:14%">支出</th></tr></thead><tbody>${list
               .map(
-                (e) => `<tr><td>${fmtDate(e.date)}</td><td>${esc(e.category)}</td><td>${esc([e.payee, e.memo].filter(Boolean).join('／'))}</td>
+                (e) => `<tr><td>${fmtDate(e.date)}${e.time ? ' ' + esc(e.time) : ''}</td><td>${esc(e.category)}</td><td>${esc([e.payee, e.memo].filter(Boolean).join('／'))}</td>
                 <td class="num">${e.type === 'income' ? yen(e.amount) : ''}</td><td class="num">${e.type === 'income' ? '' : yen(e.amount)}</td></tr>`
               )
               .join('')}</tbody></table>`
@@ -1878,8 +2198,20 @@
     });
     $('#save-all').addEventListener('click', async () => {
       let n = 0;
-      for (const item of state.scan.filter((s) => s.status === 'done')) if (await saveScan(item, true)) n++;
-      toast(`${n}件を保存しました`);
+      let skipped = 0;
+      for (const item of state.scan.filter((s) => s.status === 'done')) {
+        // すでに登録済みと同じらしいものは、確かめてもらうために残す
+        if (scanDuplicate(item, true)) {
+          skipped++;
+          continue;
+        }
+        if (await saveScan(item, true)) n++;
+      }
+      state.scan.forEach((s) => {
+        const c = $('#scan-' + s.id + ' .dup-warn');
+        if (c && s.status === 'done') c.innerHTML = dupWarnHtml(s);
+      });
+      toast(skipped ? `${n}件を保存しました。同じレシートかもしれない${skipped}枚は残してあります` : `${n}件を保存しました`);
     });
     modal().addEventListener('click', (ev) => {
       if (ev.target === modal()) closeModal();
