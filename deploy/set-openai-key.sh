@@ -46,7 +46,7 @@ show() {
   else
     c_warn 'APIキー: 未設定（レシートは端末の中で読み取ります）'
   fi
-  echo "モデル : ${model:-gpt-5-mini（既定）}"
+  echo "モデル : ${model:-gpt-6.1-terra（既定）}"
   echo "保存先 : ${ENV_FILE}"
 }
 
@@ -62,13 +62,13 @@ case "${MODE}" in
     restart_if_running
     ;;
   --model)
-    read -r -p 'モデル名（空のままEnterで既定の gpt-5-mini）: ' model
+    read -r -p 'モデル名（空のままEnterで既定の gpt-6.1-terra）: ' model
     if [ -n "${model}" ] && ! [[ "${model}" =~ ^[A-Za-z0-9._:-]+$ ]]; then
       c_err 'モデル名に使えない文字が入っています。'
       exit 1
     fi
     set_line OPENAI_MODEL "${model}"
-    c_ok "モデル: ${model:-gpt-5-mini（既定）}"
+    c_ok "モデル: ${model:-gpt-6.1-terra（既定）}"
     restart_if_running
     ;;
   set)

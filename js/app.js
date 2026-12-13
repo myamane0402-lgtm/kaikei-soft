@@ -106,7 +106,7 @@
         <form id="ai-form" class="form-grid" autocomplete="off">
           <label class="full">管理パスワード<input type="password" name="password" autocomplete="current-password" required placeholder="Pi の data/admin-password.txt にあります"></label>
           <label class="full">新しいAPIキー（変えないときは空のまま）<input type="password" name="key" autocomplete="new-password" spellcheck="false" placeholder="sk-..."></label>
-          <label class="full"><span>モデル（変えないときは空のまま。ふつうは <span id="ai-default-model">gpt-5-mini</span>）</span><input type="text" name="model" spellcheck="false" placeholder="gpt-5-mini"></label>
+          <label class="full"><span>モデル（変えないときは空のまま。ふつうは <span id="ai-default-model">gpt-6.1-terra</span>）</span><input type="text" name="model" spellcheck="false" placeholder="gpt-6.1-terra"></label>
           <div class="btn-row wrap full">
             <button class="btn primary" type="submit">確認して保存</button>
             <button class="btn" type="button" id="ai-test-new">保存せずに確認</button>
@@ -139,6 +139,12 @@
           st.fromEnv ? '<br><span class="muted">キーは環境変数で渡されています。画面で変えても、Pi を再起動すると環境変数のキーに戻ります。</span>' : ''
         }`
       : 'APIキー：<b>未設定</b>';
+    if (st.retired) {
+      const r = st.retired;
+      el.innerHTML += `<br><span class="exp">設定のモデル「${esc(r.model)}」は OpenAI が ${esc(r.date.replace(/-/g, '/'))} に提供を終えたため、代わりに「${esc(
+        r.next
+      )}」を使っています。</span>`;
+    }
     if (st.last) {
       const t = new Date(st.last.at);
       const when = `${t.getMonth() + 1}/${t.getDate()} ${String(t.getHours()).padStart(2, '0')}:${String(t.getMinutes()).padStart(2, '0')}`;
@@ -148,6 +154,8 @@
     }
     const dm = $('#ai-default-model');
     if (dm && st.defaultModel) dm.textContent = st.defaultModel;
+    const mi = $('#ai-form [name=model]');
+    if (mi && st.defaultModel) mi.placeholder = st.defaultModel;
   }
   function showAiResult(ok, msg) {
     const el = $('#ai-result');
