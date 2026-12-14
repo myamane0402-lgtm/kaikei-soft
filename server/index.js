@@ -447,6 +447,39 @@ function checkAdmin(req, password) {
   throw Object.assign(new Error('管理パスワードがちがいます'), { status: 403 });
 }
 
+// 管理者ログイン：パスワードが合えば、しばらく使える合言葉（トークン）を渡す。
+// 設定画面のAI設定は、このトークンがあるときだけ見たり変えたりできる。
+const ADMIN_SESSION_MS = 8 * 60 * 60 * 1000;
+const sessions = new Map();
+function newSession() {
+  const now = Date.now();
+  for (const [t, exp] of sessions) if (exp <= now) sessions.delete(t);
+  const token = crypto.randomBytes(32).toString('hex');
+  const expiresAt = now + ADMIN_SESSION_MS;
+  sessions.set(token, expiresAt);
+  return { token, expiresAt };
+}
+function sessionToken(req) {
+  const t = String(req.headers['x-admin-token'] || '');
+  return /^[0-9a-f]{64}$/.test(t) ? t : '';
+}
+function hasSession(req) {
+  const t = sessionToken(req);
+  const exp = t && sessions.get(t);
+  if (!exp) return false;
+  if (exp <= Date.now()) {
+    sessions.delete(t);
+    return false;
+  }
+  return true;
+}
+/** 管理者として使えるかを確かめる（ログイン中、または管理パスワードつき） */
+function requireAdmin(req, body) {
+  if (hasSession(req)) return;
+  if (body && body.password) return checkAdmin(req, body.password);
+  throw Object.assign(new Error('管理者としてログインしてください'), { status: 401 });
+}
+
 function aiStatus() {
   const key = process.env.OPENAI_API_KEY || '';
   return {
@@ -514,16 +547,32 @@ const MODEL_RE = /^[A-Za-z0-9._:-]{1,80}$/;
 
 async function aiAdmin(req, res, action) {
   const m = req.method;
-  if (action === 'status' && m === 'GET') return send(res, 200, aiStatus());
+
+  if (action === 'login' && m === 'POST') {
+    const body = await readJson(req);
+    checkAdmin(req, body.password);
+    console.log('[設定] 管理者がログインしました');
+    return send(res, 200, newSession());
+  }
+  if (action === 'logout' && m === 'POST') {
+    const t = sessionToken(req);
+    if (t) sessions.delete(t);
+    return send(res, 200, { ok: true });
+  }
+  if (action === 'session' && m === 'GET') return send(res, 200, { admin: hasSession(req) });
+
+  if (action === 'status' && m === 'GET') {
+    requireAdmin(req);
+    return send(res, 200, aiStatus());
+  }
 
   if (action === 'test' && m === 'POST') {
     const body = await readJson(req);
+    requireAdmin(req, body);
     let key = process.env.OPENAI_API_KEY || '';
     const model = body.model ? String(body.model).trim() : currentModel();
     if (!MODEL_RE.test(model)) return fail(res, 400, 'モデル名に使えない文字が入っています');
     if (body.key) {
-      // 保存する前の新しいキーを試すときは、管理パスワードが要る
-      checkAdmin(req, body.password);
       key = String(body.key).trim();
       if (!KEY_RE.test(key)) return fail(res, 400, 'APIキーの形が違うようです（sk- で始まる文字列です）');
     }
@@ -532,7 +581,7 @@ async function aiAdmin(req, res, action) {
 
   if (action === 'key' && m === 'PUT') {
     const body = await readJson(req);
-    checkAdmin(req, body.password);
+    requireAdmin(req, body);
     const key = body.key ? String(body.key).trim() : '';
     const model = body.model === undefined ? null : String(body.model || '').trim();
     if (key && !KEY_RE.test(key)) return fail(res, 400, 'APIキーの形が違うようです（sk- で始まる文字列です）');
@@ -561,7 +610,7 @@ async function aiAdmin(req, res, action) {
 
   if (action === 'key' && m === 'DELETE') {
     const body = await readJson(req);
-    checkAdmin(req, body.password);
+    requireAdmin(req, body);
     await serial(() => setEnvLine('OPENAI_API_KEY', ''));
     delete process.env.OPENAI_API_KEY;
     console.log('[設定] 画面からAPIキーを消しました');
@@ -585,7 +634,7 @@ async function api(req, res, parts) {
     try {
       return await aiAdmin(req, res, store);
     } catch (e) {
-      if (e.status === 403 || e.status === 429) return fail(res, e.status, e.message);
+      if (e.status === 401 || e.status === 403 || e.status === 429) return fail(res, e.status, e.message);
       throw e;
     }
   }

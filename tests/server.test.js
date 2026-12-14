@@ -125,14 +125,14 @@ test('AIでの読み取り：キーはサーバーから送り、ジャンルは
   assert.ok(lastAI.body.response_format.json_schema.schema.required.includes('time'));
   // 使ったトークン数を返し、設定画面の「前回の読み取り」にも出す
   assert.deepEqual(j.usage, { input: 3456, output: 789 });
-  const st = await (await fetch(base + '/api/ai/status')).json();
+  const st = await (await fetch(base + '/api/ai/status', await adm())).json();
   assert.deepEqual(st.last.usage, { input: 3456, output: 789 });
 });
 
 test('提供が終わったモデル（gpt-5-mini）が設定されていても、後継のモデルで読み取る', async () => {
   process.env.OPENAI_MODEL = 'gpt-5-mini';
   try {
-    const st = await (await fetch(base + '/api/ai/status')).json();
+    const st = await (await fetch(base + '/api/ai/status', await adm())).json();
     assert.equal(st.savedModel, 'gpt-5-mini');
     assert.equal(st.model, 'gpt-6.1-terra');
     assert.deepEqual(st.retired, { model: 'gpt-5-mini', date: '2026-12-11', next: 'gpt-6.1-terra' });
@@ -142,9 +142,9 @@ test('提供が終わったモデル（gpt-5-mini）が設定されていても�
     assert.equal(lastAI.body.model, 'gpt-6.1-terra');
     // 日付つきの版も同じ
     process.env.OPENAI_MODEL = 'gpt-5-mini-2025-08-07';
-    assert.equal((await (await fetch(base + '/api/ai/status')).json()).model, 'gpt-6.1-terra');
+    assert.equal((await (await fetch(base + '/api/ai/status', await adm())).json()).model, 'gpt-6.1-terra');
     // 接続確認で gpt-5-mini を名指しすると、提供終了と後継を教える
-    const t = JSON.parse((await call('POST', 'test', { model: 'gpt-5-mini' })).text);
+    const t = JSON.parse((await call('POST', 'test', { model: 'gpt-5-mini' }, true)).text);
     assert.equal(t.ok, false);
     assert.match(t.message, /提供を終えた/);
     assert.match(t.message, /gpt-6\.1-terra/);
@@ -170,7 +170,7 @@ test('モデルが無いときの 404 は、OpenAI の説明も出す', async ()
 
 test('AI読み取りの失敗は理由が分かり、設定画面に前回の結果が出る', async () => {
   await fetch(base + '/api/analyze', { method: 'POST', body: JSON.stringify({ image: 'data:image/jpeg;base64,' + Buffer.from('ok').toString('base64') }) });
-  let st = await (await fetch(base + '/api/ai/status')).json();
+  let st = await (await fetch(base + '/api/ai/status', await adm())).json();
   assert.equal(st.last.ok, true);
   fail400 = true;
   try {
@@ -180,7 +180,7 @@ test('AI読み取りの失敗は理由が分かり、設定画面に前回の結
     const j = await r.json();
     assert.match(j.error, /400/);
     assert.match(j.error, /Unsupported parameter/);
-    st = await (await fetch(base + '/api/ai/status')).json();
+    st = await (await fetch(base + '/api/ai/status', await adm())).json();
     assert.equal(st.last.ok, false);
     assert.match(st.last.message, /Unsupported parameter/);
   } finally {
@@ -193,13 +193,48 @@ test('AI読み取りの失敗は理由が分かり、設定画面に前回の結
 const NEW_KEY = 'sk-proj-NEWkey_for-tests-0123456789wxyz';
 const BAD_KEY = 'sk-bad-key-for-tests-000000000000abcd';
 const pw = () => fs.readFileSync(path.join(DATA, 'admin-password.txt'), 'utf8').trim();
-const call = async (method, p, body) => {
-  const r = await fetch(base + '/api/ai/' + p, { method, body: body ? JSON.stringify(body) : undefined });
+const call = async (method, p, body, admin) => {
+  const r = await fetch(base + '/api/ai/' + p, { method, body: body ? JSON.stringify(body) : undefined, headers: admin ? (await adm()).headers : {} });
   return { status: r.status, text: await r.text() };
 };
+// 管理者ログインして、AI設定を見るためのトークンをもらう（1回だけ）
+let TOKEN = '';
+async function adm() {
+  if (!TOKEN) {
+    const r = await fetch(base + '/api/ai/login', { method: 'POST', body: JSON.stringify({ password: pw() }) });
+    TOKEN = (await r.json()).token;
+  }
+  return { headers: { 'x-admin-token': TOKEN } };
+}
+
+test('AI設定はログインしないと見られない。ログインはパスワードで、トークンで使える', async () => {
+  assert.equal((await call('GET', 'status')).status, 401);
+  assert.equal((await call('POST', 'test', {})).status, 401);
+  assert.equal((await call('PUT', 'key', { model: 'gpt-6-luna' })).status, 401);
+  assert.equal((await call('GET', 'status', null, false)).status, 401);
+  const bad = await fetch(base + '/api/ai/login', { method: 'POST', body: JSON.stringify({ password: 'wrong' }) });
+  assert.equal(bad.status, 403);
+  assert.ok(!('token' in (await bad.json())));
+  const ok = await fetch(base + '/api/ai/login', { method: 'POST', body: JSON.stringify({ password: pw() }) });
+  assert.equal(ok.status, 200);
+  const j = await ok.json();
+  assert.match(j.token, /^[0-9a-f]{64}$/);
+  assert.ok(j.expiresAt > Date.now());
+  const h = { 'x-admin-token': j.token };
+  assert.equal((await (await fetch(base + '/api/ai/session', { headers: h })).json()).admin, true);
+  assert.equal((await (await fetch(base + '/api/ai/session')).json()).admin, false);
+  assert.equal((await fetch(base + '/api/ai/status', { headers: h })).status, 200);
+  // 作り物のトークンは使えない
+  assert.equal((await fetch(base + '/api/ai/status', { headers: { 'x-admin-token': 'f'.repeat(64) } })).status, 401);
+  // ログアウトすると使えなくなる
+  await fetch(base + '/api/ai/logout', { method: 'POST', headers: h });
+  assert.equal((await fetch(base + '/api/ai/status', { headers: h })).status, 401);
+  // 読み取りと ping はログインなしで使える（ふだんの読み取りのため）
+  assert.equal((await fetch(base + '/api/ping')).status, 200);
+});
 
 test('状態の確認ではキーの末尾4文字だけを返す', async () => {
-  const r = await call('GET', 'status');
+  const r = await call('GET', 'status', null, true);
   assert.equal(r.status, 200);
   const j = JSON.parse(r.text);
   assert.equal(j.configured, true);
@@ -208,20 +243,20 @@ test('状態の確認ではキーの末尾4文字だけを返す', async () => {
   assert.ok(!r.text.includes('sk-test'));
 });
 
-test('いまのキーで接続確認（パスワードは要らない）', async () => {
-  const r = await call('POST', 'test', {});
+test('いまのキーで接続確認（ログイン中ならパスワードは要らない）', async () => {
+  const r = await call('POST', 'test', {}, true);
   const j = JSON.parse(r.text);
   assert.equal(j.ok, true);
   assert.equal(modelChecks.at(-1), 'Bearer sk-test-key-for-unit-tests');
-  const bad = JSON.parse((await call('POST', 'test', { model: 'no-such' })).text);
+  const bad = JSON.parse((await call('POST', 'test', { model: 'no-such' }, true)).text);
   assert.equal(bad.ok, false);
   assert.equal(bad.code, 'http404');
 });
 
 test('新しいキーを試す・保存するには管理パスワードが要る', async () => {
-  assert.equal((await call('POST', 'test', { key: NEW_KEY })).status, 403);
+  assert.equal((await call('POST', 'test', { key: NEW_KEY })).status, 401);
   assert.equal((await call('PUT', 'key', { key: NEW_KEY, password: 'wrong' })).status, 403);
-  assert.equal((await call('DELETE', 'key', {})).status, 403);
+  assert.equal((await call('DELETE', 'key', {})).status, 401);
   assert.equal(fs.readFileSync(path.join(DATA, '.env'), 'utf8'), 'SECRET=1');
   // 形のおかしいキーは断る
   assert.equal((await call('PUT', 'key', { key: 'abc', password: pw() })).status, 400);
@@ -274,7 +309,7 @@ test('キーを消すと AI は止まる', async () => {
   assert.equal(JSON.parse(r.text).status.configured, false);
   assert.ok(!/OPENAI_API_KEY/.test(fs.readFileSync(path.join(DATA, '.env'), 'utf8')));
   assert.equal((await (await fetch(base + '/api/ping')).json()).ai, false);
-  assert.equal(JSON.parse((await call('POST', 'test', {})).text).code, 'nokey');
+  assert.equal(JSON.parse((await call('POST', 'test', {}, true)).text).code, 'nokey');
 });
 
 test('パスワードを5回まちがえると、しばらく断る', async () => {
