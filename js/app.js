@@ -97,7 +97,24 @@
     }
     const info = DB.serverInfo || {};
     const secure = location.protocol === 'https:' || /^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname);
-    return `<div class="card small" id="ai-card"><h3>レシートの読み取り（AI）</h3>
+    const httpNote = secure ? '' : '<br><b>この画面は暗号化されていない http で開いています。</b>同じWi-Fiの中だけで使うか、Tailscale の https のアドレスで開いてから入力すると安心です。';
+    const adm = adminSession();
+    if (!adm) {
+      // ふだんはAIの設定を出さず、管理者ログインの入り口だけ置く
+      return `<div class="card small" id="admin-card"><details id="admin-login"${state.adminMsg ? ' open' : ''}><summary>🔒 管理者ログイン</summary>
+        <p class="muted small">AIでの読み取りの設定（APIキー・モデル・接続確認）は、管理者としてログインすると表示されます。</p>
+        <form id="admin-login-form" class="form-grid" autocomplete="off">
+          <label class="full">管理パスワード<input type="password" name="password" autocomplete="current-password" required placeholder="Pi の data/admin-password.txt にあります"></label>
+          <div class="btn-row full"><button class="btn primary" type="submit">ログイン</button></div>
+        </form>
+        <div class="notice error" id="admin-login-msg"${state.adminMsg ? '' : ' hidden'}>${esc(state.adminMsg || '')}</div>
+        <p class="muted small">ログインはこのタブを閉じるか、8時間たつと切れます。${httpNote}</p></details></div>`;
+    }
+    const until = new Date(adm.expiresAt);
+    return `<div class="card small" id="ai-card"><div class="admin-bar"><span class="badge">🔓 管理者としてログイン中（${until.getMonth() + 1}/${until.getDate()} ${pad(until.getHours())}:${pad(
+      until.getMinutes()
+    )}まで）</span><span class="spacer"></span><button class="btn small" type="button" id="admin-logout">ログアウト</button></div>
+      <h3>レシートの読み取り（AI）</h3>
       ${
         info.ai
           ? `<label class="check"><input type="checkbox" id="use-ai" ${state.settings.useAI !== false ? 'checked' : ''}> AI（OpenAI ${esc(info.aiModel || 'GPT')}）で読み取る</label>
@@ -109,9 +126,8 @@
       <div class="btn-row wrap"><button class="btn" id="ai-test" type="button">🔌 接続を確認</button></div>
       <div class="notice" id="ai-result" hidden></div>
       <details class="ai-admin" id="ai-admin">
-        <summary>APIキー・モデルを変える（管理パスワードが必要です）</summary>
+        <summary>APIキー・モデルを変える</summary>
         <form id="ai-form" class="form-grid" autocomplete="off">
-          <label class="full">管理パスワード<input type="password" name="password" autocomplete="current-password" required placeholder="Pi の data/admin-password.txt にあります"></label>
           <label class="full">新しいAPIキー（変えないときは空のまま）<input type="password" name="key" autocomplete="new-password" spellcheck="false" placeholder="sk-..."></label>
           <fieldset class="full model-pick"><legend>使うモデル（ふつうは <span id="ai-default-model">gpt-6.1-terra</span>）</legend>
             ${Models.MODELS.map(
@@ -128,9 +144,7 @@
             <button class="btn danger" type="button" id="ai-remove">キーを消す</button>
           </div>
         </form>
-        <p class="muted">入力したキーは Pi の data/.env だけに保存され、画面に表示したり、スマホやパソコンに送り返したりはしません。${
-          secure ? '' : '<br><b>この画面は暗号化されていない http で開いています。</b>同じWi-Fiの中だけで使うか、Tailscale の https のアドレスで開いてから入力すると安心です。'
-        }</p>
+        <p class="muted">入力したキーは Pi の data/.env だけに保存され、画面に表示したり、スマホやパソコンに送り返したりはしません。${httpNote}</p>
       </details>
       <div class="muted">${local}</div></div>`;
   }
@@ -166,16 +180,76 @@
       if (!known) form.model.value = model || '';
     }
   }
+  // ---------- 管理者ログイン（このタブの中だけ覚える） ----------
+  const ADMIN_KEY = 'kaikei-admin';
+  function adminSession() {
+    try {
+      const a = JSON.parse(sessionStorage.getItem(ADMIN_KEY) || 'null');
+      if (a && /^[0-9a-f]{64}$/.test(a.token) && a.expiresAt > Date.now()) return a;
+    } catch (e) {
+      /* 読めないときはログインしていない扱い */
+    }
+    sessionStorage.removeItem(ADMIN_KEY);
+    return null;
+  }
+  function endAdminSession(msg) {
+    sessionStorage.removeItem(ADMIN_KEY);
+    state.adminMsg = msg || '';
+    if (state.view === 'settings') renderSettings();
+    state.adminMsg = '';
+  }
   async function aiFetch(method, p, body) {
+    const headers = { 'Content-Type': 'application/json' };
+    const adm = adminSession();
+    if (adm) headers['X-Admin-Token'] = adm.token;
     const res = await fetch(DB.api('ai/' + p), {
       method,
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: body ? JSON.stringify(body) : undefined,
       cache: 'no-store',
     });
     const j = await res.json().catch(() => ({}));
+    if (res.status === 401 && adm) {
+      endAdminSession('ログインの期限が切れました。もう一度ログインしてください。');
+      throw new Error('ログインの期限が切れました');
+    }
     if (!res.ok) throw new Error(j.error || `うまくいきませんでした（${res.status}）`);
     return j;
+  }
+  function bindAdminLogin() {
+    const form = $('#admin-login-form');
+    if (form) {
+      form.addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        const btn = $('button[type=submit]', form);
+        btn.disabled = true;
+        const msg = $('#admin-login-msg');
+        try {
+          const r = await aiFetch('POST', 'login', { password: form.password.value });
+          form.password.value = '';
+          sessionStorage.setItem(ADMIN_KEY, JSON.stringify({ token: r.token, expiresAt: r.expiresAt }));
+          renderSettings();
+          const card = $('#ai-card');
+          if (card) card.scrollIntoView({ block: 'start' });
+          toast('管理者としてログインしました');
+        } catch (e) {
+          msg.hidden = false;
+          msg.textContent = '⚠️ ' + e.message;
+          btn.disabled = false;
+        }
+      });
+    }
+    const out = $('#admin-logout');
+    if (out)
+      out.addEventListener('click', async () => {
+        try {
+          await aiFetch('POST', 'logout');
+        } catch (e) {
+          /* つながらなくても、この端末ではログアウトする */
+        }
+        endAdminSession();
+        toast('ログアウトしました');
+      });
   }
   function showAiStatus(st) {
     const el = $('#ai-status');
@@ -234,10 +308,11 @@
     }
   }
   function bindAiSettings() {
+    bindAdminLogin();
     if (DB.mode !== 'server' || !$('#ai-card')) return;
     aiFetch('GET', 'status')
       .then(showAiStatus)
-      .catch(() => ($('#ai-status').textContent = 'OpenAI の設定を読み込めませんでした。'));
+      .catch(() => $('#ai-status') && ($('#ai-status').textContent = 'OpenAI の設定を読み込めませんでした。'));
     const busy = (btn, on) => {
       btn.disabled = on;
       if (on) btn.dataset.label = btn.textContent;
@@ -268,13 +343,12 @@
       return r.value === '__other' ? form.model.value.trim() : r.value;
     };
     // モデルは、選び直したときだけ送る
-    const values = () => ({ password: form.password.value, key: form.key.value.trim(), model: radios.some((x) => x.dataset.touched) ? pickedModel() : '' });
+    const values = () => ({ key: form.key.value.trim(), model: radios.some((x) => x.dataset.touched) ? pickedModel() : '' });
     $('#ai-test-new').addEventListener('click', async (ev) => {
       const v = values();
-      if (!v.password) return form.password.reportValidity();
       busy(ev.target, true);
       try {
-        const r = await aiFetch('POST', 'test', { password: v.password, key: v.key || undefined, model: v.model || undefined });
+        const r = await aiFetch('POST', 'test', { key: v.key || undefined, model: v.model || undefined });
         showAiResult(r.ok, r.message);
       } catch (e) {
         showAiResult(false, e.message);
@@ -287,7 +361,7 @@
       const btn = $('button[type=submit]', form);
       busy(btn, true);
       try {
-        const body = { password: v.password };
+        const body = {};
         if (v.key) body.key = v.key;
         if (v.model) body.model = v.model;
         if (!v.key && !v.model) {
@@ -299,7 +373,6 @@
         if (r.saved) {
           form.key.value = '';
           radios.forEach((x) => delete x.dataset.touched);
-          form.password.value = '';
           showAiResult(r.test.ok, r.test.ok ? '保存しました。' + r.test.message : '保存しました。ただし確認はできませんでした：' + r.test.message);
           busy(btn, false);
           await afterAiChange(r.status);
@@ -312,12 +385,9 @@
       busy(btn, false);
     });
     $('#ai-remove').addEventListener('click', async () => {
-      const v = values();
-      if (!v.password) return form.password.reportValidity();
       if (!confirm('サーバーに保存した OpenAI の APIキーを消します。AIでの読み取りは止まり、この端末での読み取りになります。よろしいですか？')) return;
       try {
-        const r = await aiFetch('DELETE', 'key', { password: v.password });
-        form.password.value = '';
+        const r = await aiFetch('DELETE', 'key', {});
         showAiResult(true, 'APIキーを消しました。');
         await afterAiChange(r.status);
       } catch (e) {
@@ -1262,7 +1332,7 @@
   /** AIを使わない理由（使えるときは空） */
   function aiUnavailableReason() {
     if (DB.mode !== 'server') return 'このページは Pi のサーバーを通さずに開いているため、AIは使えません。';
-    if (!(DB.serverInfo && DB.serverInfo.ai)) return 'Pi に OpenAI の APIキーが設定されていないため、AIは使いませんでした（設定画面から入れられます）。';
+    if (!(DB.serverInfo && DB.serverInfo.ai)) return 'Pi に OpenAI の APIキーが設定されていないため、AIは使いませんでした（管理者が設定画面から入れられます）。';
     if (state.settings.useAI === false) return '設定で「AIで読み取る」をオフにしているため、AIは使いませんでした。';
     return '';
   }

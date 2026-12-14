@@ -473,3 +473,8 @@ tr.excluded td { background: #fafafa; }
 .model-grid th { text-align: left; font-size: 0.8rem; color: var(--muted); font-weight: 600; padding: 4px 6px; border-bottom: 1px solid var(--line); }
 .model-grid th.num, .model-grid td.num { text-align: right; }
 .model-grid td { padding: 8px 6px; border-bottom: 1px solid var(--line); vertical-align: top; }
+
+/* 管理者ログイン中の表示 */
+.admin-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+#admin-login summary { cursor: pointer; font-weight: 600; }
+#admin-login .form-grid { margin-top: 8px; }
