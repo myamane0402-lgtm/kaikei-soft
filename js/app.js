@@ -1148,6 +1148,7 @@
         <select id="lg-order" aria-label="並び順"><option value="asc">古い順</option><option value="desc">新しい順</option></select>
         <span class="spacer"></span>
         ${selTop}
+        <button class="btn" id="lg-sheet">🔍 Excelで見る</button>
         <button class="btn primary" id="lg-xlsx">📊 Excelでダウンロード</button>
         <button class="btn" id="lg-csv">📄 CSV</button>
       </div>
@@ -1179,6 +1180,7 @@
     $$('[data-group]', el).forEach((b) => b.addEventListener('click', () => ((f.group = b.dataset.group === '1'), renderLedger())));
     $('#lg-csv').addEventListener('click', () => exportCsv(sorted(list, 'asc')));
     $('#lg-xlsx').addEventListener('click', () => exportXlsx(sorted(list, 'asc'), state.period, ledgerFilterLabel()));
+    $('#lg-sheet').addEventListener('click', () => showSheets(sorted(list, 'asc'), state.period, ledgerFilterLabel()));
     bindEntryRows(el);
     bindSelect(el);
   }
@@ -2081,6 +2083,13 @@
   function exportXlsx(list, p, filterLabel) {
     const X = window.KaikeiXlsx;
     if (!X) return toast('Excelの書き出し機能を読み込めませんでした。ページを開き直してください');
+    const wb = workbookData(list, p, filterLabel);
+    const bytes = X.build(wb.sheets, { title: wb.title });
+    download(wb.filename, new Blob([bytes], { type: X.MIME }));
+    toast(`${list.length}件をExcelで書き出しました`);
+  }
+  /** Excel の3つのシート（帳簿・集計・月別）の中身を作る。ダウンロードと画面の表示で同じものを使う */
+  function workbookData(list, p, filterLabel) {
     const st = state.settings;
     const team = st.teamName || 'クラブ';
     const r = periodRange(p);
@@ -2197,10 +2206,94 @@
     mon.push([{ v: '合計', s: 'total' }, mSum('B', s.income), mSum('C', s.expense), mSum('D', s.income - s.expense), { v: s.list.length, t: 'num', s: 'total' }]);
     const monthSheet = { name: '月別', rows: mon, cols: [14, 13, 13, 13, 8], freeze: 3 };
 
-    const bytes = X.build([ledgerSheet, reportSheet, monthSheet], { title: `${team} 会計` });
     const safe = (x) => String(x).replace(/[\\/:*?"<>|]/g, '');
-    download(`会計_${safe(team)}_${safe(p === 'all' ? '全期間' : pLabel)}_${todayStr()}.xlsx`, new Blob([bytes], { type: X.MIME }));
-    toast(`${list.length}件をExcelで書き出しました`);
+    return {
+      sheets: [ledgerSheet, reportSheet, monthSheet],
+      title: `${team} 会計`,
+      filename: `会計_${safe(team)}_${safe(p === 'all' ? '全期間' : pLabel)}_${todayStr()}.xlsx`,
+    };
+  }
+
+  // ---------- Excel の表を画面で見る ----------
+  /** セル1つを画面に出す文字と見た目にする（Excel の表示形式に合わせる） */
+  function sheetCellView(c) {
+    if (c == null || c === '') return { text: '', cls: '', raw: '' };
+    const o = typeof c === 'object' ? c : { v: c };
+    const cls = [o.s ? 'xs-' + o.s : ''];
+    let text;
+    let num = false;
+    if (o.t === 'date' && /^\d{4}-\d{2}-\d{2}$/.test(String(o.v))) {
+      text = fmtDate(o.v);
+      num = true;
+    } else if (o.f || o.t === 'num' || typeof o.v === 'number') {
+      const n = Number(o.v) || 0;
+      text = o.s === 'yen' || o.s === 'totalYen' ? Math.round(n).toLocaleString('ja-JP') : String(n);
+      num = true;
+      if (n < 0) cls.push('xs-neg');
+    } else text = o.v == null ? '' : String(o.v);
+    if (num) cls.push('xs-num');
+    return { text, cls: cls.filter(Boolean).join(' '), raw: o.f ? '=' + o.f : text };
+  }
+  function sheetGridHtml(sh) {
+    const X = window.KaikeiXlsx;
+    const width = Math.max(1, (sh.cols || []).length, ...sh.rows.map((r) => r.length));
+    const k = window.innerWidth < 600 ? 6.5 : 8; // スマホでは少し詰める
+    const colW = (i) => Math.round(((sh.cols || [])[i] || 10) * k + 10);
+    const total = 40 + Array.from({ length: width }, (_, i) => colW(i)).reduce((a, b) => a + b, 0);
+    let html = `<table class="xsheet" style="width:${total}px"><colgroup><col class="xs-rowhead-col">${Array.from({ length: width }, (_, i) => `<col style="width:${colW(i)}px">`).join('')}</colgroup>
+      <thead><tr><th class="xs-corner"></th>${Array.from({ length: width }, (_, i) => `<th>${X.colName(i)}</th>`).join('')}</tr></thead><tbody>`;
+    sh.rows.forEach((r, ri) => {
+      html += `<tr><th class="xs-rowhead">${ri + 1}</th>`;
+      for (let ci = 0; ci < width; ci++) {
+        const v = sheetCellView(r[ci]);
+        html += `<td class="${v.cls}" data-ref="${X.colName(ci)}${ri + 1}" data-raw="${esc(v.raw)}"${v.text.length > 8 ? ` title="${esc(v.text)}"` : ''}>${esc(v.text)}</td>`;
+      }
+      html += '</tr>';
+    });
+    return html + '</tbody></table>';
+  }
+  /** 帳簿・集計・月別を、Excel のような表で見る */
+  function showSheets(list, p, filterLabel) {
+    if (!window.KaikeiXlsx) return toast('Excelの表示を読み込めませんでした。ページを開き直してください');
+    const wb = workbookData(list, p, filterLabel);
+    let cur = 0;
+    const draw = () => {
+      const sh = wb.sheets[cur];
+      $('#modal-body').innerHTML = `
+        <div class="modal-head"><h2>🔍 Excelで見る</h2><button class="icon-btn" data-act="close" aria-label="閉じる">✕</button></div>
+        <div class="xs-tabs" role="tablist">${wb.sheets
+          .map((x, i) => `<button type="button" role="tab" class="xs-tab${i === cur ? ' on' : ''}" aria-selected="${i === cur}" data-sheet="${i}">${esc(x.name)}</button>`)
+          .join('')}</div>
+        <div class="xs-fbar"><span class="xs-ref" id="xs-ref">A1</span><span class="xs-fx">fx</span><span class="xs-raw" id="xs-raw"></span></div>
+        <div class="xs-wrap" id="xs-wrap">${sheetGridHtml(sh)}</div>
+        <p class="muted small">ダウンロードする Excel ファイルと同じ中身です。合計のセルを押すと、上に Excel の式が出ます。${
+          filterLabel ? '「集計」と「月別」は、絞り込みに関係なく期間全体の数字です。' : ''
+        }</p>
+        <div class="btn-row wrap"><button class="btn primary" data-act="xlsx">📊 Excelでダウンロード</button><button class="btn" data-act="close">閉じる</button></div>`;
+      $$('[data-act=close]', modal()).forEach((b) => b.addEventListener('click', closeModal));
+      $('[data-act=xlsx]', modal()).addEventListener('click', () => exportXlsx(list, p, filterLabel));
+      $$('[data-sheet]', modal()).forEach((b) =>
+        b.addEventListener('click', () => {
+          cur = Number(b.dataset.sheet);
+          draw();
+        })
+      );
+      const pick = (td) => {
+        $$('.xsheet td.sel', modal()).forEach((x) => x.classList.remove('sel'));
+        td.classList.add('sel');
+        $('#xs-ref').textContent = td.dataset.ref;
+        $('#xs-raw').textContent = td.dataset.raw;
+      };
+      $('#xs-wrap').addEventListener('click', (ev) => {
+        const td = ev.target.closest('td[data-ref]');
+        if (td) pick(td);
+      });
+      const first = $('.xsheet td[data-ref="A1"]', modal());
+      if (first) pick(first);
+    };
+    draw();
+    modal().classList.add('wide');
+    if (!modal().open) modal().showModal();
   }
   async function backup() {
     toast('バックアップを作っています…');
@@ -2424,6 +2517,7 @@
     modal().addEventListener('click', (ev) => {
       if (ev.target === modal()) closeModal();
     });
+    modal().addEventListener('close', () => modal().classList.remove('wide'));
     window.addEventListener('afterprint', () => ($('#print-area').innerHTML = ''));
     state.view = VIEWS.includes((location.hash || '').slice(1)) ? location.hash.slice(1) : 'home';
     render();

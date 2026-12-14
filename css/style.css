@@ -478,3 +478,32 @@ tr.excluded td { background: #fafafa; }
 .admin-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
 #admin-login summary { cursor: pointer; font-weight: 600; }
 #admin-login .form-grid { margin-top: 8px; }
+
+/* Excelで見る（表計算ソフトのような表示） */
+.modal.wide { max-width: 1200px; }
+.xs-tabs { display: flex; gap: 4px; border-bottom: 2px solid #1f7a45; margin-bottom: 0; overflow-x: auto; }
+.xs-tab { border: 1px solid #c9ced6; border-bottom: 0; background: #f4f6f9; padding: 6px 16px; border-radius: 8px 8px 0 0; font-size: 0.95rem; cursor: pointer; color: #333; white-space: nowrap; }
+.xs-tab.on { background: #1f7a45; border-color: #1f7a45; color: #fff; font-weight: 700; }
+.xs-fbar { display: flex; align-items: center; gap: 8px; border: 1px solid #c9ced6; border-top: 0; padding: 4px 8px; font-size: 0.85rem; background: #fff; min-height: 30px; }
+.xs-ref { min-width: 44px; font-weight: 700; color: #1f7a45; }
+.xs-fx { font-style: italic; color: #888; border-left: 1px solid #ddd; border-right: 1px solid #ddd; padding: 0 6px; }
+.xs-raw { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: ui-monospace, Menlo, Consolas, monospace; }
+.xs-wrap { overflow: auto; max-height: calc(100vh - 290px); min-height: 160px; border: 1px solid #c9ced6; border-top: 0; margin-bottom: 8px; background: #fff; }
+.xsheet { border-collapse: separate; border-spacing: 0; table-layout: fixed; font-size: 0.85rem; }
+.xsheet th, .xsheet td { border-right: 1px solid #e1e4e8; border-bottom: 1px solid #e1e4e8; padding: 3px 6px; height: 24px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.xsheet thead th { position: sticky; top: 0; z-index: 2; background: #eef1f4; color: #555; font-weight: 500; text-align: center; }
+.xsheet .xs-rowhead, .xsheet .xs-corner { position: sticky; left: 0; z-index: 1; background: #eef1f4; color: #555; font-weight: 500; text-align: center; width: 40px; }
+.xsheet .xs-corner { z-index: 3; }
+.xsheet col.xs-rowhead-col { width: 40px; }
+.xsheet td { cursor: cell; background: transparent; }
+.xsheet td.sel { outline: 2px solid #1f7a45; outline-offset: -2px; }
+.xsheet td.xs-num { text-align: right; font-variant-numeric: tabular-nums; }
+.xsheet td.xs-neg { color: #c0392b; }
+.xsheet td.xs-head { background: #dceaf7; font-weight: 700; border-top: 1px solid #9aa1ab; border-bottom-color: #9aa1ab; }
+.xsheet td.xs-total, .xsheet td.xs-totalYen { background: #f2f4f7; font-weight: 700; border-top: 1px solid #9aa1ab; border-bottom-color: #9aa1ab; }
+.xsheet td.xs-title { font-weight: 700; font-size: 1.05rem; overflow: visible; }
+.xsheet td.xs-muted { color: #6b7684; font-size: 0.8rem; overflow: visible; }
+@media (max-width: 640px) {
+  .xs-wrap { max-height: calc(100vh - 300px); }
+  .modal.wide { width: calc(100% - 12px); }
+}
